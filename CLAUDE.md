@@ -36,3 +36,15 @@ your own — the rule above still applies.
 
 Tests and docs that cannot reach the ISO are the one exception, and only if you have checked
 that they cannot. When unsure, treat it as code and wait.
+
+## ✅ "Done" means VERIFIED, not just committed — HARD RULE
+Before triggering a build, re-check whatever was changed **last**. A clean `git status` is
+not evidence that the work is right — it only says nothing is unsaved.
+
+An ISO was cut and failed 21 minutes in on a change that was fully committed and pushed,
+and whose test suite was green, because the suite did not check the thing that was actually
+broken. Being finished editing is not the same as being finished.
+
+Write each repository its own commit message describing what happened *in that repository*.
+Reusing one message across two repos put a description of work that never happened into the
+history of the one it did not happen in.

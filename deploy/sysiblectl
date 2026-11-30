@@ -197,6 +197,70 @@ _warn() { printf '%s\n' "${YELLOW}$*${RESET}" >&2; }
 _err()  { printf '%s\n' "${RED}ERROR: $*${RESET}" >&2; }
 _die()  { _err "$@"; exit 1; }
 
+# Can this host reach the registry a build pulls its base images from?
+#
+# Reported from a fresh Sysible Server: `sysiblectl start slop` sat in buildkit
+# and then printed
+#
+#     failed to fetch anonymous token: ... lookup auth.docker.io on
+#     172.16.100.2:53: no such host
+#   ERROR: Sysible SLOP gateway: compose failed to build or start it
+#
+# under a wall of solver output. The host had no working DNS. install-sysible
+# has checked exactly this before it starts anything and says so in a sentence;
+# the build path never did, so the SAME fault produced a clear diagnosis from
+# one command in this suite and a stack trace from another.
+#
+# This file already does the right thing for the git half of the problem (see
+# the pull failure above: "That is a network/DNS fault, not a problem with the
+# checkout ... Every 'docker build' below will fail the same way"). This is that
+# sentence, moved to where the build happens.
+#
+# ANY http answer means DNS, TCP and TLS all worked: the registry answers an
+# unauthenticated /token with 401, and a 401 from Docker Hub is a reachable
+# Docker Hub. Skippable for a host with a registry mirror or the base images
+# already pulled -- same switch install-sysible honours.
+# Is every image this compose project needs already in the local image store?
+#
+# ISOs up to and including v1.0.11 shipped the platform's images, built in CI,
+# and loaded them at boot. NEWER ONES DO NOT: the ISO now ships only the
+# DEPENDENCIES (Docker, compose, the toolchain) and install-sysible fetches the
+# platform from github.com. This check still matters for both kinds of host --
+# one installed from an older ISO, and one where an operator loaded images by
+# hand -- because on a host that HAS them, building is hopeless anyway: every
+# service's Dockerfile fetches from PyPI, npm, Debian or Alpine, so `up --build`
+# fails on the first `pip install` with the images sitting right there unused.
+#
+# Only the FIRST bring-up consults this. `update` has its own `up -d --build`
+# and keeps it: an update whose whole purpose is new code must rebuild.
+_images_all_present() {
+  local cfg="$1" img list
+  list="$( cd "$(dirname "$cfg")" 2>/dev/null || exit 1
+           "${DC[@]}" -f "$cfg" config --images 2>/dev/null )" || return 1
+  [[ -n "${list//[[:space:]]/}" ]] || return 1
+  while read -r img; do
+    [[ -n "$img" ]] || continue
+    docker image inspect "$img" >/dev/null 2>&1 || return 1
+  done <<< "$list"
+  return 0
+}
+
+_registry_ready() {
+  case "${SYSIBLE_SKIP_REGISTRY_CHECK:-}" in 1|true|yes|on) return 0 ;; esac
+  command -v curl >/dev/null 2>&1 || return 0   # nothing to probe with; let the build speak
+  curl -sS --max-time 10 -o /dev/null \
+      "https://auth.docker.io/token?service=registry.docker.io" >/dev/null 2>&1 && return 0
+  _err "This host cannot reach Docker Hub (auth.docker.io)."
+  _err "  That is a network or DNS fault, not a problem with the checkout or the compose file."
+  _err "  A build pulls its base images from there, so it would fail minutes from now."
+  _warn "  Check:  getent hosts auth.docker.io ; cat /etc/resolv.conf ; ping -c1 1.1.1.1"
+  _warn "  Docker can resolve differently from the host behind a NAT gateway. If the host"
+  _warn "  resolves it but a build still cannot:  sudo systemctl restart docker"
+  _warn "  Registry mirror, or base images already pulled? Skip this check:"
+  _warn "      sudo SYSIBLE_SKIP_REGISTRY_CHECK=1 ${0##*/} ..."
+  return 1
+}
+
 # Resolve through symlinks to the REAL script in the checkout — `install` puts a
 # `sysible_ctl` symlink on PATH, and first-run `up` must find the Controller
 # repo (this script lives at <controller-checkout>/deploy/sysible_ctl).
@@ -316,6 +380,76 @@ _compose_file_in() {
   done
   return 1
 }
+# Every network git call goes through this. git writes its credential prompt to
+# /dev/tty, which `$( ... 2>&1 )` does NOT capture: an operator running
+# `sysiblectl update all` in a terminal sees "Pulling latest code (git) in ..."
+# and then a bare
+#     Username for 'https://github.com':
+# and the command sits there forever. Reported from a real Server.
+#
+# It happens on a PUBLIC repo because the ISO ships actions/checkout's
+# Authorization header inside .git/config. Once an Authorization header is
+# configured git never falls back to anonymous: it sends the dead token, GitHub
+# answers 401, and git stops to ask. GIT_TERMINAL_PROMPT=0 makes it FAIL there
+# instead. The empty askpass vars stop a desktop session popping a GUI dialog in
+# its place -- the same hang with a window around it -- and BatchMode does the
+# same for an ssh remote. A credential helper the operator configured themselves
+# is left alone, so a host with real access still fetches.
+#
+# This comment used to say the header was "now stripped at build time, and
+# strippable on an installed host". Neither was true: nothing in this tree
+# stripped it, and there was no repair verb. The symptom was reported again from
+# a real Server -- `sysiblectl update all`, then a bare
+#     Username for 'https://github.com':
+# sitting there forever. Failing instead of hanging is better, but it is still a
+# dead end: nothing tells the operator the checkout is carrying a credential at
+# all, and on a PUBLIC repo there is nothing to authenticate with in the first
+# place. So _strip_ci_credentials below removes it, and says so.
+_git() {
+  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= SSH_ASKPASS= \
+  GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new}" \
+  git "$@"
+}
+
+
+# Remove a build-time credential from a checkout before pulling through it.
+#
+# A tree cut by actions/checkout carries the CI job's token in .git/config:
+#
+#     [http "https://github.com/"]
+#         extraheader = AUTHORIZATION: basic <base64>
+#
+# That token died with the job that made the ISO. git will not fall back to
+# anonymous while one is configured, so every pull on every host built from that
+# image authenticates with a dead credential against a PUBLIC repository and is
+# refused -- then asks for a username that does not exist.
+#
+# Only an AUTHORIZATION extraheader is touched. That exact shape is CI residue;
+# an operator does not hand-write one. A credential HELPER, a token in a remote
+# URL, a different extraheader, and anything under --global or --system are all
+# left exactly as they are, so a host with real credentials keeps them.
+_strip_ci_credentials() {
+  local gr="$1" k found=0
+  command -v git >/dev/null 2>&1 || return 0
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    # Match on the VALUE, not the key: the key only says "a header is set here".
+    if git -C "$gr" config --local --get-all "$k" 2>/dev/null \
+         | grep -qiE '^[[:space:]]*AUTHORIZATION:'; then
+      git -C "$gr" config --local --unset-all "$k" 2>/dev/null || true
+      found=1
+      _warn "  Removed a build-time credential ($k) from $gr/.git/config."
+    fi
+  done < <(git -C "$gr" config --local --name-only --get-regexp \
+             '^http\..*\.extraheader$' 2>/dev/null || true)
+  if [[ $found -eq 1 ]]; then
+    _warn "  It was baked in when this host's image was built and expired with that"
+    _warn "  build. git does not fall back to anonymous while one is configured, so"
+    _warn "  every pull sent a dead token and was asked for a password that does not"
+    _warn "  exist. These repositories are public: pulling anonymously from here."
+  fi
+}
+
 
 # Walk up from $1 to find the enclosing git checkout root, or fail.
 _git_root() {
@@ -357,6 +491,36 @@ _warn_half_recreated() {
   _warn "  finished. Complete it from the HOST (never from inside the stack):"
   _warn "    $(basename "$0") $p start"
   return 0
+}
+
+# Is this product's console port actually PUBLISHED on the host?
+#
+# In the integrated (SLOP) layout it deliberately is not. docker-compose.yml
+# publishes the gateway's 80/443 and the Controller's agent API and nothing else;
+# the controller service says so in a comment -- "NOT the console (8800). The
+# gateway reaches it at controller:8800 on this network; publishing it would put a
+# door beside the front door" -- and slep and connect carry `expose:` alone.
+#
+# So probing https://127.0.0.1:8800 there is knocking on a door this layout is
+# built never to open. The probe waited its full 60s and then called a healthy app
+# dead: reported with a screenshot showing 9/9 containers Running, the apps
+# serving 200s on their own health paths, docker itself saying (healthy), and this
+# CLI announcing that two of them were NOT answering.
+_published_on_host() {
+  local c port
+  c="$(_p_container "$1")"; port="$(_p_port "$1")"
+  docker inspect -f '{{json .NetworkSettings.Ports}}' "$c" 2>/dev/null \
+    | grep -q "\"${port}/tcp\":\[{"
+}
+
+# Docker's own verdict, for a container whose port we cannot reach from here.
+# compose gives each app a healthcheck, so this is the same signal `docker ps`
+# shows -- and in the report it already read "healthy" while this CLI was calling
+# the app dead. Prints: healthy | unhealthy | starting | none | (empty if no such
+# container, which the caller already has a message for).
+_container_health() {
+  docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+    "$(_p_container "$1")" 2>/dev/null || true
 }
 
 # The HTTP status a product answers its health path with — or nothing at all.
@@ -404,6 +568,20 @@ _health_verdict() {
 # a minute and does the reporting, so a line per attempt would bury the result.
 _health() {
   local p="$1" out code url
+  # Not published here? Then there is nothing on 127.0.0.1:<port> to ask, by
+  # design, and docker's healthcheck is the signal that means what this function
+  # is for. Only "none"/unknown falls through to the HTTP probe, so a product
+  # without a healthcheck behaves exactly as before.
+  if ! _published_on_host "$p"; then
+    local _hs; _hs="$(_container_health "$p")"
+    case "$_hs" in
+      healthy)
+        _ok "  health: OK  ($(_p_container "$p") reports healthy; its console is behind the gateway, not on :$(_p_port "$p"))"
+        return 0 ;;
+      starting|unhealthy)
+        return 1 ;;
+    esac
+  fi
   out="$(_health_probe "$p")" || return 1
   code="${out%% *}"; url="${out#* }"
   _health_verdict "$p" "$code" || return 1
@@ -476,6 +654,21 @@ _health_wait() {
   # "Not answering" and "answering with a status I refuse" are different faults
   # and need different advice; saying the first when it was the second is how an
   # operator ends up restarting a service that was never the problem.
+  # Say the RIGHT thing about an unpublished port. "NOT answering on 8800" is a
+  # lie when nothing was ever meant to answer there, and it sends the operator to
+  # restart a service that was fine.
+  # Only when the container EXISTS. A missing container is a different fault with
+  # a different message ("the stack did not start"), and calling that "the port is
+  # not published" would bury it -- caught by the existing bring-up suite.
+  if docker inspect "$c" >/dev/null 2>&1 && ! _published_on_host "$p"; then
+    _err "$(_p_pretty "$p") did not become healthy after ${secs}s."
+    _warn "  Port ${port} is NOT published in this layout — the gateway is the only"
+    _warn "  front door, so there is nothing to reach on 127.0.0.1:${port} and none"
+    _warn "  was expected. Docker's healthcheck says: $(_container_health "$p")"
+    _warn "  what each service is doing: $(basename "$0") $p status"
+    _warn "  the service's own words:    $(basename "$0") $p logs"
+    return 1
+  fi
   local last; last="$(_health_probe "$p" || true)"
   if [[ -n "$last" ]]; then
     _err "$(_p_pretty "$p") answered ${last%% *} on port ${port} after ${secs}s — not a healthy status."
@@ -781,8 +974,12 @@ p_update() {
     _hdr "Pulling latest code (git) in $gr"
     # Captured, not streamed, so the failure can be CLASSIFIED and not just shown.
     # Printed either way, unchanged.
+    # Before the pull, not after a failure: a dead build-time credential makes
+    # the pull fail (or, on an older build, hang) and there is nothing to learn
+    # from letting that happen first.
+    _strip_ci_credentials "$gr"
     local pull_out pull_rc=0
-    pull_out="$(git -C "$gr" pull --ff-only 2>&1)" || pull_rc=$?
+    pull_out="$(_git -C "$gr" pull --ff-only 2>&1)" || pull_rc=$?
     printf '%s\n' "$pull_out"
     if [[ $pull_rc -eq 0 ]]; then
       after="$(git -C "$gr" rev-parse --short HEAD 2>/dev/null || true)"
@@ -802,9 +999,34 @@ p_update() {
         _err "  This host could not REACH github.com. That is a network/DNS fault, not a"
         _err "  problem with the checkout — nothing here needs fixing."
         _warn "  Check: getent hosts github.com ; cat /etc/resolv.conf ; ping -c1 1.1.1.1"
+        _warn "  (If that file keeps reverting, it is generated — DHCP or systemd-resolved"
+        _warn "   rewrites it. Set the resolver where it is configured, not in the file.)"
         _warn "  Every 'docker build' below will fail the same way, for the same reason."
+        # Say the isolated case out loud rather than leaving it as a failed pull.
+        #
+        # Guarded on the images being THERE, which is the only honest test now.
+        # An older ISO carried them, so a host installed from one never pulled
+        # from Docker Hub; the current ISO carries neither images nor source, so
+        # on such a host this branch does not fire and the generic advice above
+        # is the right advice. Neither kind ever carried the source: a checkout
+        # baked into an image shipped a live CI token in v1.0.10 and was stale
+        # the moment it was built, so install-sysible clones it. Either way this
+        # host needed github.com once and needs it for every update.
+        if [ -s /usr/share/sysible/app-images/sysible-images.tar ]; then
+          _warn ""
+          _warn "  This host has the platform's container IMAGES on disk (an older Sysible"
+          _warn "  ISO shipped them), so its first install never touched Docker Hub and"
+          _warn "  never built anything. The SOURCE was never in the ISO: it was cloned from"
+          _warn "  github.com, and an update is new source, so it has to be reachable."
+          _warn "  A host with no route out cannot update from source at all; move it to a"
+          _warn "  newer version by installing a newer ISO."
+        fi
       else
         _warn "Nothing new can be built until that checkout can fast-forward. Usual causes:"
+        _warn "  * a credential the host does not have: these repositories are PUBLIC, so"
+        _warn "      a pull should need none. If git asked for a username, something is"
+        _warn "      configured to authenticate: git -C $gr config --local --list | grep -i auth"
+        _warn "      (a build-time AUTHORIZATION header is removed automatically above)"
         _warn "  * no upstream for this branch: git -C $gr status -sb"
         _warn "      fix: git -C $gr branch --set-upstream-to=origin/\$(git -C $gr branch --show-current)"
         _warn "  * local edits block the fast-forward: git -C $gr status --short"
@@ -881,6 +1103,10 @@ p_update() {
   _compose ps 2>/dev/null || docker ps -a --filter "name=^/${CONTAINER}$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
   local health_rc=0
   _health_wait "$p" || health_rc=1
+  # Asked after the health wait, because a container that is still coming up has
+  # not necessarily been recreated yet.
+  local land_rc=0
+  _verify_build_landed "$p" "$rev" || land_rc=1
   if [[ $gw_rc -ne 0 ]]; then
     # The images were rebuilt, but the gateway is NOT running the config that was
     # just pulled. Saying "updated" here is the lie that hid this for a whole day.
@@ -894,6 +1120,13 @@ p_update() {
     _err "$(_p_pretty "$p"): rebuilt from the code ALREADY on disk — the source never advanced, so this is not an update to newer code (see above)."
     return 1
   fi
+  if [[ $land_rc -ne 0 ]]; then
+    # Reported BEFORE health, because a container that is healthy and running last
+    # week's code is the failure this check exists for: everything else goes green
+    # and the fix that was just built never ships.
+    _err "$(_p_pretty "$p"): rebuilt, but the new images are not what is running (see above)."
+    return 1
+  fi
   if [[ $health_rc -ne 0 ]]; then
     # Everything above may have succeeded and the thing still not serve. Reporting
     # "updated" over a product that answers nothing is the same lie as reporting a
@@ -902,6 +1135,81 @@ p_update() {
     return 1
   fi
   _ok "$(_p_pretty "$p") updated${after:+ to $after}. Volume '$(_p_volume "$p")' preserved."
+}
+
+# DID THE BUILD ACTUALLY BECOME WHAT IS RUNNING?
+#
+# `compose up -d --build` reports success for two different outcomes: it built a
+# new image AND recreated the container onto it, or it built a new image and left
+# the container where it was. Only the first is an update. Nothing here told them
+# apart, so a green `sysiblectl update slop` could leave every container running
+# the code it was already running.
+#
+# This is not hypothetical and it is not rare. Chasing it from the outside, the
+# checkout commit was right and the image timestamp was right -- both were
+# checked, repeatedly -- and the container was still older than both, because the
+# one thing never compared was the container against the image. That is the
+# comparison below.
+#
+# Two questions, because they fail differently:
+#
+#   1. Is the container's image the image its tag points at NOW? If the tag moved
+#      and the container did not, compose built something nothing is running.
+#      This is the one that hid: `docker inspect <container> --format {{.Image}}`
+#      against `docker image inspect <tag> --format {{.Id}}`. Looking at either
+#      alone tells you nothing, which is exactly why looking at either alone was
+#      what happened.
+#   2. Is the commit baked into that image the commit we just built from?
+#      SYSIBLE_REV is passed as a build arg by the compose file and kept as an ENV
+#      (see docker-compose.yml's header), so the running container can be asked
+#      which source it came from rather than inferred from file dates.
+#
+# Only images THIS platform builds carry the stamp. Stock images -- caddy,
+# postgres -- carry none and are not ours to judge, so an unstamped container is
+# skipped rather than failed.
+_container_rev() {
+  docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+    | sed -n 's/^SYSIBLE_REV=//p' | head -1
+}
+
+_verify_build_landed() {
+  local p="$1" want="$2" ids id name got cimg ctag timg bad="" checked=0
+  if [[ -z "$want" ]]; then
+    # Not a git checkout, so there is no commit to compare against. Say so rather
+    # than passing silently: a check that cannot run is not a check that passed.
+    _warn "  Cannot confirm the running containers are the build just made:"
+    _warn "  this product is not a git checkout, so there is no commit to compare."
+    return 0
+  fi
+  ids="$(_compose ps -q 2>/dev/null || true)"
+  [[ -n "$ids" ]] || return 0
+  while read -r id; do
+    [[ -n "$id" ]] || continue
+    got="$(_container_rev "$id")"
+    [[ -n "$got" ]] || continue            # stock image, not built here
+    checked=$((checked + 1))
+    name="$(docker inspect "$id" --format '{{.Name}}' 2>/dev/null | sed 's|^/||')"
+    cimg="$(docker inspect "$id" --format '{{.Image}}' 2>/dev/null)"
+    ctag="$(docker inspect "$id" --format '{{.Config.Image}}' 2>/dev/null)"
+    timg="$(docker image inspect "$ctag" --format '{{.Id}}' 2>/dev/null || true)"
+    if [[ -n "$timg" && -n "$cimg" && "$timg" != "$cimg" ]]; then
+      bad="$bad
+       ${name:-$id}: running image ${cimg#sha256:}, but $ctag is now ${timg#sha256:}
+         -- a new image was built and this container was never moved onto it"
+    elif [[ "$got" != "$want" ]]; then
+      bad="$bad
+       ${name:-$id}: built from $got, expected $want"
+    fi
+  done <<< "$ids"
+  if [[ -n "$bad" ]]; then
+    _err "$(_p_pretty "$p"): the build did NOT become what is running:$bad"
+    _warn "  The command would otherwise have reported success over containers"
+    _warn "  serving the code they were already serving."
+    _warn "  Force it onto the new images:  $(basename "$0") $p update --force-recreate"
+    return 1
+  fi
+  (( checked > 0 )) && _ok "All $checked built container(s) are running this build ($want)."
+  return 0
 }
 
 # Has the Caddyfile changed since the running gateway read it?
@@ -1483,19 +1791,51 @@ _stack_has_containers() {
 p_stop()    { _hdr "Stopping $(_p_pretty "$1")";   if _discover "$1"; then _compose stop;    else docker stop    "$(_p_container "$1")" >/dev/null; fi && _ok "stopped (data volumes preserved)"; }
 
 p_backup() {
-  local p="$1" stamp file vol
+  local p="$1" stamp file vol wrote=0
   stamp="$(date +%Y%m%d-%H%M%S)"
   # One tarball per named volume (a product may keep state in several).
   for vol in $(_p_volume "$p"); do
     file="${vol}-backup-${stamp}.tgz"
     if docker volume inspect "$vol" >/dev/null 2>&1; then
       _hdr "Backing up volume '$vol' -> $PWD/$file"
-      docker run --rm -v "${vol}:/data:ro" -v "$PWD:/backup" alpine tar czf "/backup/${file}" -C /data .
-      _ok "  wrote $PWD/$file"
+      # The archive is created 0600, not fixed up afterwards.
+      #
+      # These volumes hold key material: slep-data carries vault.key — the master
+      # key for every secret in SLEP's vault, sitting beside the database it
+      # encrypts — and the console's TLS key; slop-caddy-data carries the front
+      # door's internal CA key; slop-tls the operator's certificate and key;
+      # sysible-data the install API key and the per-host SSH keys; slop-idp-data
+      # the user database.
+      #
+      # Every one of those files is 0600 in the volume, and tar preserves those
+      # modes INSIDE the archive — which is the trap, because it makes extraction
+      # look safe. The archive ITSELF was 0644, so any local user could read the
+      # vault master key straight out of it with `tar xzf` and never touch the
+      # volume. `umask 077` in the container means it is never even briefly
+      # readable; the chmod covers a target that somehow already existed.
+      #
+      # The Controller's own tools/backup_lib.py opens its archive 0600 and spells
+      # out why in its header. This is that same conclusion, applied to the command
+      # an operator actually runs.
+      #
+      # $file is passed as an ARGUMENT rather than interpolated into the script
+      # text, so a volume name can never be read as shell.
+      docker run --rm -v "${vol}:/data:ro" -v "$PWD:/backup" alpine \
+        sh -c 'umask 077; exec tar czf "/backup/$1" -C /data .' sh "$file"
+      chmod 600 "$PWD/$file" 2>/dev/null || true
+      wrote=$((wrote + 1))
+      _ok "  wrote $PWD/$file (0600)"
     else
       _warn "  volume '$vol' not found — skipping (is $(_p_pretty "$p") deployed here?)"
     fi
   done
+  if (( wrote > 0 )); then
+    _warn ""
+    _warn "  These archives hold key material — SLEP's vault master key, the front"
+    _warn "  door's CA and TLS keys, the install API key, the per-host SSH keys. Each"
+    _warn "  is as sensitive as this host itself. They are 0600; keep them that way,"
+    _warn "  move them somewhere encrypted, and do not leave them in a checkout."
+  fi
 }
 
 p_destroy() {
@@ -1559,6 +1899,16 @@ p_rebuild() {
   cfg="$(_compose_file_in "$dir")" || _die "$(_p_pretty "$p"): no docker-compose.yml under $dir (or $dir/deploy)."
   _detect_compose
 
+  # Before minutes of buildkit, not after: a build cannot succeed if the base
+  # images cannot be fetched, and the operator should be told which fact is
+  # wrong rather than handed a solver trace.
+  # Only when something actually has to be built. A host carrying every image
+  # needs no registry, and refusing it there would break the airgapped case this
+  # exists to support.
+  if ! _images_all_present "$cfg"; then
+    _registry_ready || return 1
+  fi
+
   local envargs=() addr=""
   # The controller must advertise a routable address to agents (not the
   # docker-bridge IP), so seed .env next to the compose file's project dir.
@@ -1606,8 +1956,18 @@ p_rebuild() {
   # gateway as up. That is how a dead front door gets announced as a success.
   local rev; rev="$(_p_rev "$dir")"
   local _ia=(); mapfile -t _ia < <(_integrated_args "$cfg")
+  # Build only what is not already here. On a host that carries the shipped
+  # images this turns a ten-minute build that needs PyPI, npm, Debian and Alpine
+  # into a start that needs nothing at all -- which is the difference between
+  # working and not working on an airgapped network.
+  local _bld=(--build)
+  if _images_all_present "$cfg"; then
+    _bld=()
+    _ok "  every image is already in the local store — starting without a rebuild."
+    _warn "  (to rebuild from source anyway: ${0##*/} $p update)"
+  fi
   if ! ( cd "$(dirname "$cfg")"; SYSIBLE_SLOP_REV="$rev" \
-         "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" up -d --build ); then
+         "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" up -d "${_bld[@]+"${_bld[@]}"}" ); then
     _err "$(_p_pretty "$p"): compose failed to build or start it (see the output above)."
     return 1
   fi
@@ -1885,6 +2245,83 @@ cmd_uninstall() {
 }
 
 # One line, on stderr, the first time someone reaches for the old name.
+# --------------------------------------------------------- first run on a host
+# "when sysible apps are chosen on install it should install the base images but
+# also ask if you want to update the software the first time that sysiblectl is
+# run on the machine."
+#
+# The question is all that is left here: whatever put the platform on this host
+# -- an older ISO's image archive, or install-sysible fetching it -- has already
+# finished by the time this runs. Asked ONCE per machine, and only where there is a person
+# to answer it. Every condition below is a way a prompt has gone wrong before: on
+# a first-boot unit it blocks the boot, in CI it hangs the job, and one that is
+# not remembered asks again on every single run forever.
+# SYSIBLE_STATE_DIR moves the machine-wide marker for hosts that keep state
+# somewhere other than /var/lib (and lets this be exercised without writing to
+# the machine running the tests). The per-user fallback is for an operator who
+# cannot write the machine-wide one — without it they would be asked forever.
+_FIRST_RUN_STATE_DIRS=("${SYSIBLE_STATE_DIR:-/var/lib/sysible}" "${XDG_STATE_HOME:-$HOME/.local/state}/sysible")
+_FIRST_RUN_FILE=update-prompt-answered
+
+_first_run_already_asked() {
+  local d
+  for d in "${_FIRST_RUN_STATE_DIRS[@]}"; do
+    [[ -e "$d/$_FIRST_RUN_FILE" ]] && return 0
+  done
+  return 1
+}
+
+# Record it in the first place that will have us. Root writes /var/lib/sysible so
+# the answer holds for every user on the box; an unprivileged operator falls back
+# to their own state dir rather than being asked on every invocation.
+_first_run_remember() {
+  local d
+  for d in "${_FIRST_RUN_STATE_DIRS[@]}"; do
+    if mkdir -p "$d" 2>/dev/null && printf '%s\n' "asked $(date -u +%FT%TZ)" > "$d/$_FIRST_RUN_FILE" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+_maybe_offer_first_update() {
+  # An explicit opt-out for automation that DOES have a tty (a packer build, an
+  # expect script, someone's Ansible with a pty allocated).
+  [[ "${SYSIBLE_NO_UPDATE_PROMPT:-}" == "1" ]] && return 0
+  _first_run_already_asked && return 0
+  # Somebody has to be able to both see the question and answer it.
+  [[ -t 0 && -t 1 ]] || return 0
+  # A tty is not proof of a person: systemd units, first-boot services and CI
+  # runners inherit one often enough to hang on a read.
+  [[ -n "${INVOCATION_ID:-}${SYSTEMD_EXEC_PID:-}${CI:-}" ]] && return 0
+  [[ "${DEBIAN_FRONTEND:-}" == "noninteractive" ]] && return 0
+  # Nothing to update FROM. A host whose platform came from an older ISO's image
+  # archive has images and no checkout; offering an update it cannot perform is
+  # worse than staying quiet.
+  command -v git >/dev/null 2>&1 || return 0
+  _git_root "$(dirname "$SELF")" >/dev/null 2>&1 || return 0
+  # Remember BEFORE acting. An update that fails, or that the operator interrupts
+  # with ^C, must not come back as the same question on the next run — and if the
+  # answer cannot be recorded at all, do not start asking something we would ask
+  # again forever.
+  _first_run_remember || return 0
+  echo
+  _hdr "First run of ${CLI_NAME} on this machine"
+  echo "  The platform is at whatever version this host was installed with."
+  echo "  Updating pulls the latest source and rebuilds the apps. It takes a few"
+  echo "  minutes and restarts them; nothing is lost."
+  echo
+  local ans=''
+  read -r -p "  Update Sysible to the latest now? [y/N] " ans || ans=''
+  echo
+  case "$ans" in
+    [Yy]*) _dispatch update all ;;
+    *) _warn "Not updating. Run '$(basename "$0") all update' whenever you want to."
+       _warn "  This is asked once per machine; it will not ask again." ;;
+  esac
+  echo
+}
+
 _warn_legacy_name() {
   [[ "$(basename "$0")" == "$CLI_LEGACY_NAME" ]] || return 0
   _warn "'$CLI_LEGACY_NAME' is now '$CLI_NAME'. Both work; the underscore is going away."
@@ -2112,6 +2549,8 @@ main() {
       _err "  put me on PATH:    $(basename "$0") install"
       exit 1 ;;
   esac
+
+  _maybe_offer_first_update
 
   local cmd="" target=""
   if _is_target "$a1"; then

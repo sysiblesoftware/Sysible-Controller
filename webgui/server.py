@@ -3069,6 +3069,33 @@ def names_check(name: str, request: Request,
                               params={"name": name}, timeout=20)
 
 
+@app.get("/api/names/server-hosts")
+def names_server_hosts(request: Request,
+                       user: str = Depends(require_operator)):
+    """The server's own /etc/hosts, for the enrollment screen to read.
+
+    THIS HOP WAS MISSING. The backend has had the route for some time --
+    /remote/names/server-hosts, guarded by require_superuser, with a test
+    asserting it is registered -- and the frontend client has called
+    /api/names/server-hosts for just as long (api.js: `serverHosts`). Nothing
+    joined them here, and the SPA catch-all answers any unknown api/ path with
+    a flat 404.
+
+    So the "Use the server's hosts file" button on Host Enrollment failed every
+    time it was pressed, and the view blamed the Controller for it: the 404
+    lands in the same catch as a genuinely unreadable file, so the operator was
+    told the Controller "cannot read /etc/hosts" and advised to mount /etc into
+    the container -- which would not have helped, because the file was never
+    asked for.
+
+    Both sides' tests passed throughout: the backend's asserted its route
+    exists, the frontend's asserted the button calls the client method. Nothing
+    checked that the path the client asks for is a path this BFF serves.
+    """
+    return _superuser_request("GET", "/remote/names/server-hosts", request,
+                              timeout=20)
+
+
 @app.put("/api/names")
 def names_put(body: NameList, request: Request,
               user: str = Depends(require_operator)):

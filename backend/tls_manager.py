@@ -30,6 +30,7 @@ content instead of server.crt's), and what new agent bundles embed (see
 backend/agent_bundle.py).
 """
 
+import logging
 import os
 import shutil
 import subprocess
@@ -49,6 +50,11 @@ KEY_FILE = CERT_DIR / "server.key"
 TRUST_FILE = CERT_DIR / "trust.crt"
 
 SERVICE_NAME = "sysible-backend"
+
+# Restart failures used to be swallowed in silence (see restart_backend). The
+# journal is the only place a dying process can leave a trace, so this module
+# logs there; "sysible.tls" mirrors webgui/server.py's "sysible.webgui".
+_log = logging.getLogger("sysible.tls")
 
 
 class TLSValidationError(ValueError):
@@ -354,20 +360,27 @@ def ensure_trust_file_exists() -> bool:
 def get_tls_info() -> dict:
     """Metadata about whatever cert is currently in front of uvicorn,
     for the Sysible Settings TLS section to display - never returns key
-    material."""
+    material.
+
+    Carries the last restart outcome ("restart", see last_restart_status) so
+    the TLS panel the console reloads after a cert change can say the restart
+    failed. A failed restart means the cert described here is NOT the cert on
+    the wire, and this is the one place that tells anyone so."""
     ensure_trust_file_exists()
+    restart = last_restart_status()
 
     if not CERT_FILE.exists():
-        return {"installed": False}
+        return {"installed": False, "restart": restart}
 
     blocks = _split_pem_blocks(CERT_FILE.read_bytes(), "CERTIFICATE")
     if not blocks:
-        return {"installed": False}
+        return {"installed": False, "restart": restart}
 
     leaf = _load_cert(blocks[0])
     info = _cert_metadata(leaf, chain_length=len(blocks) - 1)
     info["installed"] = True
     info["has_trust_file"] = TRUST_FILE.exists()
+    info["restart"] = restart
     return info
 
 
@@ -381,6 +394,65 @@ def trust_bundle_bytes() -> bytes:
     if not TRUST_FILE.exists():
         raise FileNotFoundError("No trust certificate installed yet.")
     return TRUST_FILE.read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# Last restart outcome
+#
+# A restart that WORKS kills this process, so there is no "it succeeded" record
+# to read - a successful restart resets this to None by starting a fresh
+# interpreter. That asymmetry is the whole point: a LIVE process whose
+# last_restart_status() reads "failed" is positive proof the restart did not
+# happen. That is the case that used to be invisible - a cert reissued, every
+# pin updated to the new one, the restart silently skipped, and the controller
+# still serving the old cert until a four-host enrolment failed 0/4 on a
+# mismatch the "fix" had created.
+# ---------------------------------------------------------------------------
+_RESTART_LOCK = threading.Lock()
+_LAST_RESTART = None
+
+
+def _record_restart(**fields) -> dict:
+    """Merge fields into the module-level record of the last restart attempt
+    and return a snapshot of it. Stamps "at" on every update."""
+    global _LAST_RESTART
+    with _RESTART_LOCK:
+        rec = dict(_LAST_RESTART or {})
+        rec.update(fields)
+        rec["at"] = _utcnow().isoformat()
+        _LAST_RESTART = rec
+        return dict(rec)
+
+
+def last_restart_status():
+    """Snapshot of the most recent restart_backend() attempt in THIS process,
+    or None if it never tried to restart itself.
+
+    state is one of:
+      "scheduled"  the background thread has been started but has not reported
+                   yet (set synchronously by restart_backend, so a route can
+                   read it without blocking on the restart)
+      "dispatched" a path handed the restart off successfully. NOT a promise
+                   the service came back - nothing here probes the wire, so
+                   "dispatched" must never be reported to an admin as "the new
+                   certificate is now being served".
+      "failed"     every path failed; "detail" says why. In a process that is
+                   still answering requests this is proof the restart did not
+                   happen.
+    """
+    with _RESTART_LOCK:
+        return dict(_LAST_RESTART) if _LAST_RESTART else None
+
+
+def restart_unconfirmed() -> bool:
+    """True when this process tried to restart itself and every path failed -
+    i.e. we are still the OLD process, so a cert installed/reissued since then
+    is NOT the one being served. Callers use this to downgrade a flat
+    "certificate installed" into "installed, but the restart could not be
+    confirmed". Deliberately False while a restart is merely "scheduled": a
+    restart is asynchronous by design and the usual outcome is success, so
+    pending is not a reason to alarm an admin."""
+    return (last_restart_status() or {}).get("state") == "failed"
 
 
 def restart_backend(delay_seconds: float = 1.5):
@@ -405,10 +477,28 @@ def restart_backend(delay_seconds: float = 1.5):
 
     Runs in a background thread after a short delay so the HTTP response
     for the request that triggered this has a chance to flush back to
-    the caller before the process serving it gets killed."""
+    the caller before the process serving it gets killed.
+
+    Returns the "scheduled" record (see last_restart_status) synchronously, so
+    a route can report what it knows without blocking on the restart. Every
+    failure is logged and recorded; see the comment in _do_restart for why the
+    success side cannot be.
+    """
+    rec = _record_restart(state="scheduled", method=None, detail=None, attempts=[])
 
     def _do_restart():
         time.sleep(delay_seconds)
+        # WHAT GETS LOGGED, AND WHY IT IS LOPSIDED: the success path kills the
+        # process that would do the logging - supervisorctl/systemctl take us
+        # down mid-call, so a "restart succeeded" line can never be written
+        # from here. So each path announces itself at INFO *before* it runs
+        # (that line survives in the journal and is the only breadcrumb a
+        # successful restart leaves), and the outcome is logged only when it
+        # FAILS: WARNING per failed path with its rc or exception, ERROR once
+        # every path is exhausted. stdout/stderr stay on DEVNULL and we stay on
+        # subprocess.call so the cgroup-escape behaviour below is unchanged -
+        # hence rc rather than the child's stderr as the reason.
+        failures = []
         # Containers have no systemd. When we run under supervisord (the Docker
         # image), bounce the backend via supervisorctl instead — it restarts the
         # program from PID 1's scope, the same "survives our own teardown"
@@ -417,19 +507,32 @@ def restart_backend(delay_seconds: float = 1.5):
         # /.dockerenv). If supervisorctl isn't reachable we fall through to the
         # systemd path below, so a non-supervised container still degrades safely.
         if os.getenv("SYSIBLE_CONTAINER") == "1" or os.path.exists("/.dockerenv"):
+            _log.info("Restarting %s via supervisorctl (container).", SERVICE_NAME)
             try:
                 rc = subprocess.call(
                     ["supervisorctl", "restart", "backend"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 if rc == 0:
-                    return
-            except (FileNotFoundError, OSError):
-                pass
+                    return _record_restart(state="dispatched", method="supervisorctl")
+                failures.append("supervisorctl restart backend: rc=%s" % rc)
+                _log.warning(
+                    "supervisorctl restart backend failed (rc=%s); falling back "
+                    "to the systemd path.", rc,
+                )
+            except (FileNotFoundError, OSError) as e:
+                failures.append("supervisorctl restart backend: %r" % (e,))
+                _log.warning(
+                    "supervisorctl is not usable (%r); falling back to the "
+                    "systemd path.", e,
+                )
         # Transient timer, detached from this service's cgroup, so the
         # restart survives sysible-backend being killed. --collect reaps
         # the unit once it's done; --on-active gives a beat for the
         # response to flush even if delay_seconds was trimmed.
+        _log.info(
+            "Restarting %s via a detached systemd-run timer.", SERVICE_NAME,
+        )
         try:
             rc = subprocess.call(
                 [
@@ -443,9 +546,20 @@ def restart_backend(delay_seconds: float = 1.5):
                 stderr=subprocess.DEVNULL,
             )
             if rc == 0:
-                return
-        except (FileNotFoundError, OSError):
-            pass
+                return _record_restart(state="dispatched", method="systemd-run",
+                                       attempts=list(failures))
+            failures.append("systemd-run timer: rc=%s" % rc)
+            _log.warning(
+                "systemd-run could not schedule the restart of %s (rc=%s); "
+                "falling back to an in-cgroup systemctl restart, which systemd "
+                "may kill mid-flight.", SERVICE_NAME, rc,
+            )
+        except (FileNotFoundError, OSError) as e:
+            failures.append("systemd-run timer: %r" % (e,))
+            _log.warning(
+                "systemd-run is not usable (%r); falling back to an in-cgroup "
+                "systemctl restart, which systemd may kill mid-flight.", e,
+            )
         # Fallback for hosts without systemd-run: at least detach into a
         # new session so the client isn't a direct child of uvicorn.
         try:
@@ -453,10 +567,30 @@ def restart_backend(delay_seconds: float = 1.5):
                 ["systemctl", "restart", SERVICE_NAME],
                 start_new_session=True,
             )
-        except OSError:
-            pass
+            # Spawned, but this is the in-cgroup path the docstring warns
+            # about: systemd can kill it mid-restart, so it is a dispatch we
+            # cannot stand behind, not a success.
+            return _record_restart(
+                state="dispatched", method="systemctl-popen",
+                detail="in-cgroup fallback; may be killed mid-restart",
+                attempts=list(failures),
+            )
+        except OSError as e:
+            failures.append("systemctl restart (in-cgroup fallback): %r" % (e,))
+            _log.warning("Could not spawn the fallback systemctl restart (%r).", e)
+        detail = "; ".join(failures)
+        _record_restart(state="failed", method=None, detail=detail,
+                        attempts=list(failures))
+        _log.error(
+            "Could NOT restart %s - every restart path failed (%s). This process "
+            "is still running, so a certificate installed or reissued just now "
+            "is NOT the one being served and clients pinned to the new one will "
+            "fail to verify. Restart %s by hand.",
+            SERVICE_NAME, detail, SERVICE_NAME,
+        )
 
     threading.Thread(target=_do_restart, daemon=True).start()
+    return rec
 
 
 # Where the on-host agent pins the controller's cert (see agent_bundle.py's

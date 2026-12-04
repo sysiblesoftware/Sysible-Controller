@@ -3221,12 +3221,28 @@ async def install_tls_certificate_route(
     except tls_manager.TLSValidationError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    # Read BEFORE scheduling: restart_backend overwrites the record with this
+    # attempt's "scheduled". A previous attempt recorded as failed, in a process
+    # still alive to answer this request, is proof the restart did not happen -
+    # so the old cert is still on the wire and this install will not take either.
+    restart_broken = tls_manager.restart_unconfirmed()
     tls_manager.restart_backend()
 
+    msg = "Certificate installed. The backend is restarting now to apply it."
+    if restart_broken:
+        msg = ("Certificate installed, but the restart could not be confirmed - the "
+               "last attempt to restart the backend failed, so this controller may "
+               "still be serving the PREVIOUS certificate. Restart the "
+               "sysible-backend service by hand and check the fingerprint before "
+               "re-trusting agents.")
     return {
         **info,
         "restarting": True,
-        "message": "Certificate installed. The backend is restarting now to apply it.",
+        # The restart is asynchronous by design (this response has to flush
+        # before uvicorn is killed), so it is never confirmed by the time we
+        # answer. Never let the console read "installed" as "now being served".
+        "restart_confirmed": False,
+        "message": msg,
     }
 
 
@@ -3274,8 +3290,20 @@ def regenerate_self_signed_route():
     # invalidates every pin, so without this the controller drops out of its own
     # fleet the instant you regenerate ("regenerate killed the enrollment").
     local_agent_retrusted = tls_manager.refresh_local_agent_trust()
+    # Read BEFORE scheduling (see the install route): a previous restart
+    # recorded as failed means we are still the old process, so the cert just
+    # reissued is NOT the one on the wire. Reporting a flat success here is how
+    # a reissue-plus-repin silently left every agent pinned to a cert the
+    # controller was not serving.
+    restart_broken = tls_manager.restart_unconfirmed()
     tls_manager.restart_backend()
     msg = "Self-signed certificate regenerated for the current address. The backend is restarting to serve it."
+    if restart_broken:
+        msg = ("Self-signed certificate reissued for the current address, but the "
+               "restart could not be confirmed - the last attempt to restart the "
+               "backend failed, so this controller may still be serving the "
+               "PREVIOUS certificate. Restart the sysible-backend service by hand "
+               "and check the fingerprint before re-trusting agents.")
     if local_agent_retrusted:
         msg += " This controller's own agent was re-trusted automatically."
     msg += (" REMOTE hosts must get the new cert to reconnect — re-download / re-run the agent bundle "
@@ -3284,6 +3312,9 @@ def regenerate_self_signed_route():
     return {
         **info,
         "restarting": True,
+        # Asynchronous by design, so never confirmed at response time - see the
+        # install route. The console must not read "regenerated" as "served".
+        "restart_confirmed": False,
         "addresses": addresses,
         "local_agent_retrusted": local_agent_retrusted,
         "message": msg,
@@ -3302,8 +3333,18 @@ def controller_restart_route():
     restart is fired ~1.5s later on a background thread (see tls_manager) so this
     response flushes to the caller before uvicorn is killed."""
     from backend import tls_manager
+    restart_broken = tls_manager.restart_unconfirmed()
     tls_manager.restart_backend()
-    return {"restarting": True, "service": "sysible-backend"}
+    out = {"restarting": True, "service": "sysible-backend",
+           # Asynchronous by design, so never confirmed at response time.
+           "restart_confirmed": False}
+    if restart_broken:
+        # The previous restart failed and we are still here to say so, so this
+        # one will very likely fail the same way rather than silently blipping.
+        out["message"] = ("The last attempt to restart the backend failed, so this "
+                          "one may not take either. If the service does not come "
+                          "back, restart sysible-backend by hand.")
+    return out
 
 
 @app.post("/controller/decommission",

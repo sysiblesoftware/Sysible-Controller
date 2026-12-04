@@ -6,7 +6,9 @@ and agents that verify it hit a hostname mismatch. These tests lock in that the
 cert is regenerated with the new SAN — and that an imported PKI cert is never
 clobbered.
 """
+import logging
 import threading
+import time
 
 import pytest
 from cryptography import x509
@@ -14,6 +16,17 @@ from cryptography import x509
 from backend import tls_manager
 import backend.db as db
 from conftest import key_headers
+
+
+@pytest.fixture(autouse=True)
+def _clean_restart_record():
+    """tls_manager records the last restart outcome in a module global (it has
+    to outlive the request that scheduled the restart). Clear it around every
+    test so one test's failed restart can't make another test's cert route
+    report "the restart could not be confirmed"."""
+    tls_manager._LAST_RESTART = None
+    yield
+    tls_manager._LAST_RESTART = None
 
 
 @pytest.fixture
@@ -246,3 +259,103 @@ def test_refresh_local_agent_trust_repins_and_bounces_local_agent(tmp_certs, mon
     assert tls_manager.refresh_local_agent_trust() is True
     assert pin.exists() and pin.read_bytes() == tls_manager.CERT_FILE.read_bytes()
     assert any("sysible-agent.service" in " ".join(c) for c in restarts)
+
+
+def _wait_for(predicate, timeout=5.0):
+    """Poll until predicate returns something truthy (the restart runs on a
+    background thread, so there is nothing to join on)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        got = predicate()
+        if got:
+            return got
+        time.sleep(0.01)
+    return None
+
+
+def test_restart_backend_logs_when_every_path_fails(monkeypatch, caplog):
+    """A restart with NO working path must be loud, not silent.
+
+    The incident this guards: a cert was reissued, every pin was updated to the
+    new one, the restart silently did not happen, the controller kept serving
+    the OLD cert, and a four-host enrolment failed 0/4 on a certificate
+    mismatch the "fix" had created. Every branch of _do_restart swallowed its
+    failure (`rc` ignored, `except OSError: pass`), so nothing was logged and
+    no caller could tell the restart had not happened.
+    """
+    # Every path fails: supervisorctl AND systemd-run return non-zero (so this
+    # holds whether or not the container branch runs), and the last-ditch
+    # in-cgroup systemctl can't even be spawned.
+    monkeypatch.setattr(tls_manager.subprocess, "call", lambda args, **kw: 7)
+
+    def no_systemctl(args, **kw):
+        raise OSError("systemctl: command not found")
+
+    monkeypatch.setattr(tls_manager.subprocess, "Popen", no_systemctl)
+
+    with caplog.at_level(logging.DEBUG, logger="sysible.tls"):
+        tls_manager.restart_backend(delay_seconds=0)
+        errors = _wait_for(
+            lambda: [r for r in caplog.records if r.levelno >= logging.ERROR]
+        )
+        assert errors, (
+            "a restart whose every path failed was SILENT — nothing logged at "
+            "ERROR, so the controller goes on serving the old cert with no trace"
+        )
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    # Each failed path says which it was and why (rc, or the exception).
+    assert warnings, "no per-path WARNING for the failed restart attempts"
+    assert any("systemd-run" in r.getMessage() for r in warnings)
+    assert "7" in text, "the non-zero return code is not in the log"
+    assert "systemctl: command not found" in text, "the exception is not in the log"
+    # The overall ERROR names the service that did not come back.
+    assert any(tls_manager.SERVICE_NAME in r.getMessage() for r in errors)
+
+
+def test_restart_outcome_is_readable_by_callers(monkeypatch):
+    """The failure has to be readable, not just greppable: a caller that
+    reissued a cert needs to be able to say "the restart could not be
+    confirmed" instead of reporting a flat success."""
+    monkeypatch.setattr(tls_manager.subprocess, "call", lambda args, **kw: 7)
+    monkeypatch.setattr(
+        tls_manager.subprocess, "Popen",
+        lambda args, **kw: (_ for _ in ()).throw(OSError("nope")),
+    )
+
+    # Scheduling is recorded synchronously, before the thread has run, so the
+    # route never has to block on an asynchronous restart to learn anything.
+    rec = tls_manager.restart_backend(delay_seconds=0)
+    assert rec and rec.get("state") == "scheduled"
+
+    failed = _wait_for(
+        lambda: (tls_manager.last_restart_status() or {}).get("state") == "failed"
+    )
+    assert failed, "the failed restart left no readable outcome behind"
+    status = tls_manager.last_restart_status()
+    assert status.get("detail"), "no reason recorded for the failed restart"
+    assert status.get("at"), "no timestamp recorded for the failed restart"
+    # A live process whose last restart is recorded as failed is proof the
+    # restart did not happen — a successful one would have killed us.
+    assert tls_manager.restart_unconfirmed() is True
+
+
+def test_regenerate_route_admits_an_unconfirmed_restart(
+    controller, superuser_headers, tmp_certs, monkeypatch
+):
+    """Reissuing a cert when the previous restart is known to have failed must
+    not report a flat success — that is exactly how the old cert kept being
+    served while the console said everything was fine."""
+    monkeypatch.setattr(tls_manager, "restart_backend", lambda *a, **k: None)
+    monkeypatch.setattr(tls_manager, "restart_unconfirmed", lambda: True)
+    tls_manager.regenerate_self_signed(ips=["192.168.1.80"])
+    db.set_controller_config("", "192.168.1.90", "ip", 9000)
+
+    r = controller.post(
+        "/controller-config/tls/regenerate-self-signed", headers=superuser_headers
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body.get("restart_confirmed") is False
+    assert "could not be confirmed" in (body.get("message") or "").lower()

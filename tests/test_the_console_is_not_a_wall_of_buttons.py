@@ -148,3 +148,36 @@ def test_the_bulk_bar_is_hidden_by_rendering_not_by_the_hidden_attribute():
     css = (ROOT / "webgui/frontend/src/styles.css").read_text(encoding="utf-8")
     assert "display: flex" in css[css.index(".he-footer-actions"):][:120], \
         "the CSS changed -- re-check whether `hidden` would now work after all"
+
+
+# ---------------------------------------------------------------- the same rules, elsewhere
+USERS = ROOT / "webgui/frontend/src/views/UserGroupPage.jsx"
+
+
+def test_user_and_group_admin_has_the_same_toolbar_fixed():
+    """It carried the Enrolled Hosts toolbar almost verbatim -- Select All beside
+    Deselect All, Collapse beside Expand -- and a "Sync Checked Hosts" button
+    sitting greyed above a list with nothing checked. Rendered: 15 visible
+    buttons, now 12.
+
+    Worth a test of its own because the rules are only worth having if they are
+    applied in both places. A console where one screen was tidied and its twin
+    was not is a console that looks inconsistent rather than tidy."""
+    src = USERS.read_text(encoding="utf-8")
+    for gone in (">Select All<", ">Deselect All<", ">Collapse<", ">Expand<"):
+        assert gone not in src, f"{gone} is back"
+    assert "allChecked ?" in src and "allCollapsed ?" in src, \
+        "the toggles do not say which way they will go"
+    assert "{checked.length > 0 && (" in src, \
+        "nothing on this screen waits for a selection any more"
+
+
+def test_no_button_offers_to_act_on_zero_hosts():
+    """"Create on 0 host(s)" and "Sync Checked Hosts" with nothing checked both
+    read as an offer to do something to nothing. A label that counts to zero is
+    worse than one that says what is missing."""
+    src = USERS.read_text(encoding="utf-8")
+    assert '"Pick target hosts first"' in src, (
+        "the create button counts to zero again instead of naming what is missing")
+    assert "`Sync ${checked.length} checked host(s)`" in src, \
+        "the sync button no longer says how many hosts it will touch"

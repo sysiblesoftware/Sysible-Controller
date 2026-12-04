@@ -1270,14 +1270,23 @@ def fleet_health(refresh: int = 0, user: str = Depends(require_login)):
             and (_t.time() - _HEALTH_CACHE["ts"]) < _HEALTH_TTL \
             and _cache_covers(_HEALTH_CACHE, _fleet_ids)
 
+    # THROUGH THE FRESHENER, like the other two sweeps. This endpoint served its
+    # cache raw, so it carried both faults the freshener exists to fix: a host
+    # back online still reading offline, and -- the reported one -- a host moved
+    # to another environment still grouped under the old one. A fifteen-second
+    # TTL makes that a short wrong answer rather than a long one, which is why it
+    # went unnoticed while posture and updates were fixed. Short and wrong is
+    # still wrong, and it is this screen's numbers the dashboard draws.
     if _fresh():
-        return {"hosts": _HEALTH_CACHE["hosts"], "cached": True, "ts": _HEALTH_CACHE["ts"]}
+        return {"hosts": _with_live_facts(_HEALTH_CACHE["hosts"]),
+                "cached": True, "ts": _HEALTH_CACHE["ts"]}
 
     with _HEALTH_LOCK:
         # Another request may have completed the sweep while we waited on the
         # lock — serve its result instead of re-sweeping.
         if _fresh():
-            return {"hosts": _HEALTH_CACHE["hosts"], "cached": True, "ts": _HEALTH_CACHE["ts"]}
+            return {"hosts": _with_live_facts(_HEALTH_CACHE["hosts"]),
+                    "cached": True, "ts": _HEALTH_CACHE["ts"]}
         return _fleet_health_sweep(force_live=bool(refresh))
 
 
@@ -1727,14 +1736,14 @@ def fleet_posture(refresh: int = 0, user: str = Depends(require_login)):
             and _cache_covers(_POSTURE_CACHE, _fleet_ids)
 
     if _fresh():
-        return {"hosts": _with_live_reachability(_POSTURE_CACHE["hosts"]),
+        return {"hosts": _with_live_facts(_POSTURE_CACHE["hosts"]),
                 "cached": True, "ts": _POSTURE_CACHE["ts"]}
 
     with _POSTURE_LOCK:
         # Re-check: another request may have just completed the sweep while we
         # waited for the lock, in which case serve its result instead of re-sweeping.
         if _fresh():
-            return {"hosts": _with_live_reachability(_POSTURE_CACHE["hosts"]),
+            return {"hosts": _with_live_facts(_POSTURE_CACHE["hosts"]),
                     "cached": True, "ts": _POSTURE_CACHE["ts"]}
         try:
             # Dashboard Compliance strip is agent-only (SSH-only hosts live in
@@ -1754,7 +1763,7 @@ def fleet_posture(refresh: int = 0, user: str = Depends(require_login)):
         # reported offline, with no posture at all, for the next five minutes --
         # and the dashboard grades eligibility from THIS flag, so a host that was
         # answering again could not be acted on. Same shape as the patch sweep.
-        return {"hosts": _with_live_reachability(hosts), "cached": False, "ts": now}
+        return {"hosts": _with_live_facts(hosts), "cached": False, "ts": now}
 
 
 def _prime_caches_loop():
@@ -2035,8 +2044,9 @@ def _probe_updates(e, cmd, last_seen, now, poll_timeout=60, exec_timeout=None):
     return {**base, "online": True, "error": None, **u}
 
 
-def _with_live_reachability(hosts):
-    """Re-judge `online` from the CURRENT heartbeat, however old the scan is.
+def _with_live_facts(hosts):
+    """Re-read what is NOT a measurement -- `online` and `environment` -- from the
+    CURRENT inventory, however old the scan is.
 
     The patch sweep is cached for 15 minutes because counting packages is heavy.
     Reachability is not: it is one instant inventory call. Serving it from the
@@ -2052,22 +2062,50 @@ def _with_live_reachability(hosts):
     the scan really did skip it, and saying "offline" about a host that is
     answering right now is the contradiction itself. It is the scan that is out
     of date, not the host that is down.
+
+    ENVIRONMENT, for the same reason and then some. It is not a reading taken off
+    the host at all -- it is a field on the host's record that a person just
+    edited, and is now looking at this screen to see. Reported with two
+    screenshots: Host Enrollment showed five hosts under Dev, the patch screen
+    showed one, because the other four were assigned after that sweep ran and the
+    sweep had frozen the value. Re-reading it costs nothing: the inventory call
+    this function already makes carries it.
+
+    Keyed by host_id AND hostname because a sweep row can be either: an agent row
+    is keyed by host_id, while merge_duplicate_host_entries gives an agent+SSH row
+    the LABEL as its id. A host the agent inventory does not name is left exactly
+    as it was -- an SSH-only host keeps its own environment (hosts.json), and a
+    failed inventory call leaves every row alone rather than repainting the fleet
+    Unassigned.
     """
     try:
-        last_seen = {a.get("host_id"): a.get("last_seen") for a in api.get_agents()}
+        agents = api.get_agents()
     except Exception:
         return hosts                      # no inventory: leave the scan's own verdict
+    last_seen = {a.get("host_id"): a.get("last_seen") for a in agents}
+    env_by_key = {}
+    for a in agents:
+        env = a.get("environment") or ""
+        for k in (a.get("host_id"), a.get("hostname")):
+            if k:
+                env_by_key.setdefault(k, env)
     import time as _t
     now = _t.time()
     out = []
     for h in hosts:
         aid = h.get("id")
+        row = h
+        # The environment is refreshed on its own key: a merged row is named, not
+        # id'd, so gating it on `aid in last_seen` would skip precisely those.
+        # Only ever ON a row that already carries one -- never invent the field.
+        if aid in env_by_key and "environment" in h:
+            row = {**row, "environment": env_by_key[aid] or "Unassigned"}
         ls = (last_seen or {}).get(aid) if aid else None
         if aid is None or aid not in last_seen:
-            out.append(h)                 # SSH-only, or no longer enrolled
+            out.append(row)               # SSH-only, or no longer enrolled
             continue
         live = bool(ls and (now - ls) <= _AGENT_ONLINE_SECONDS)
-        row = {**h, "online": live}
+        row = {**row, "online": live}
         if live and h.get("error") == "offline":
             row["error"] = "not scanned — the host was unreachable when this ran"
         out.append(row)
@@ -2091,7 +2129,7 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
             and _cache_covers(_UPDATES_CACHE, _fleet_ids)
 
     if _fresh():
-        return {"hosts": _with_live_reachability(_UPDATES_CACHE["hosts"]),
+        return {"hosts": _with_live_facts(_UPDATES_CACHE["hosts"]),
                 "cached": True, "stale": False, "ts": _UPDATES_CACHE["ts"]}
 
     # STALE-WHILE-REVALIDATE. Whoever opened the console used to run the sweep
@@ -2114,12 +2152,12 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
         # old scan's "stale" label. The flag has to describe what was returned.
         aged, aged_ts = _UPDATES_CACHE["hosts"], _UPDATES_CACHE["ts"]
         _kick_updates_refresh()
-        return {"hosts": _with_live_reachability(aged),
+        return {"hosts": _with_live_facts(aged),
                 "cached": True, "stale": True, "ts": aged_ts}
 
     with _UPDATES_LOCK:
         if _fresh():
-            return {"hosts": _with_live_reachability(_UPDATES_CACHE["hosts"]),
+            return {"hosts": _with_live_facts(_UPDATES_CACHE["hosts"]),
                     "cached": True, "stale": False, "ts": _UPDATES_CACHE["ts"]}
         try:
             hosts, now = _updates_sweep(live=bool(live))
@@ -2127,7 +2165,7 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
             raise _bad_gateway(e)
         # Same path for a fresh scan: judged moments ago, so this is a no-op --
         # but one code path means the two can never drift into disagreeing.
-        return {"hosts": _with_live_reachability(hosts), "cached": False,
+        return {"hosts": _with_live_facts(hosts), "cached": False,
                 "stale": False, "ts": now}
 
 

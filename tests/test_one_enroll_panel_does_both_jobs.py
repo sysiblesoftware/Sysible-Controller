@@ -139,8 +139,10 @@ def page_dir(tmp_path_factory):
     # The view imports the real CopyButton. Stage it rather than stubbing it: it
     # needs nothing but React, so the bundle exercises the actual Copy control.
     (src / "components").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(FRONTEND / "src" / "components" / "CopyButton.jsx",
-                 src / "components" / "CopyButton.jsx")
+    # Every component the view imports, staged rather than stubbed. Listed here,
+    # so a new import in the view fails this bundle naming the missing file.
+    for comp in ("CopyButton.jsx", "RowMenu.jsx"):
+        shutil.copy2(FRONTEND / "src" / "components" / comp, src / "components" / comp)
     (src / "api.js").write_text(
         _STUB_API.replace("__SERVER_HOSTS__", json.dumps(SERVER_HOSTS)),
         encoding="utf-8")

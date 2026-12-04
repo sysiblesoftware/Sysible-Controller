@@ -3,6 +3,7 @@ import { api } from "../api.js";
 import { confirmDialog } from "../confirmDialog.js";
 import CopyButton from "../components/CopyButton.jsx";
 
+import RowMenu from "../components/RowMenu.jsx";
 // Host Enrollment — agent bundle (download + curl), enrolled hosts grouped by
 // environment with multi-select, environment assignment, sudo policy, AND the
 // full Webserver Portal administration (status/port/credentials/sessions/files),
@@ -262,6 +263,14 @@ export default function HostEnrollment() {
 
   const idOf = (a) => a.host_id || a.id;
   const toggle = (id) => setChecked((c) => c.includes(id) ? c.filter((x) => x !== id) : [...c, id]);
+
+  // Which way the two toolbar toggles will go. Selectable means AGENT hosts: an
+  // SSH-only row has no checkbox at all (every bulk action is an agent route),
+  // so counting it would leave "Select all" never reaching "Clear selection" on
+  // a fleet that has one.
+  const selectable = useMemo(() => rows.filter((a) => !a.ssh_only).map(idOf), [rows]);
+  const allChecked = selectable.length > 0 && selectable.every((id) => checked.includes(id));
+  const allCollapsed = groups.length > 0 && groups.every(([e]) => collapsed[e]);
 
   async function run(fn, okMsg, busyLabel) {
     setErr(""); setMsg(""); setBusy(busyLabel || "");
@@ -688,11 +697,20 @@ export default function HostEnrollment() {
       <div className="he-2col">
         <fieldset className="tool-group-box he-hosts">
           <legend>Enrolled Hosts (grouped by environment)</legend>
+          {/* TWO TOGGLES AND A REFRESH, not five buttons. "Select All" beside
+              "Deselect All" always leaves one of the pair doing nothing, and the
+              same for Collapse/Expand -- so each pair is one control that says
+              which way it will go. Nothing is lost: both directions are still
+              one click, and the label now tells you which one you are getting. */}
           <div className="ctl-row" style={{ marginBottom: 8, flexWrap: "wrap" }}>
-            <button className="btn ghost sm" onClick={() => setChecked(agents.map(idOf))}>Select All</button>
-            <button className="btn ghost sm" onClick={() => setChecked([])}>Deselect All</button>
-            <button className="btn ghost sm" onClick={() => setCollapsed(Object.fromEntries(groups.map(([e]) => [e, true])))}>Collapse All</button>
-            <button className="btn ghost sm" onClick={() => setCollapsed({})}>Expand All</button>
+            <button className="btn ghost sm"
+                    onClick={() => setChecked(allChecked ? [] : agents.filter((a) => !a.ssh_only).map(idOf))}>
+              {allChecked ? "Clear selection" : "Select all"}
+            </button>
+            <button className="btn ghost sm"
+                    onClick={() => setCollapsed(allCollapsed ? {} : Object.fromEntries(groups.map(([e]) => [e, true])))}>
+              {allCollapsed ? "Expand all" : "Collapse all"}
+            </button>
             <button className="btn ghost sm" onClick={load}>Refresh</button>
           </div>
           <div style={{ flex: 1, overflowY: "auto" }}>
@@ -747,19 +765,36 @@ export default function HostEnrollment() {
                             ? " · SSH only — no agent has reported"
                             : a.last_seen != null ? ` · seen ${fmtSeen(a.last_seen)}` : ""}</span>
                       </span>
+                      {/* ONE CONTROL PER ROW. Five hosts used to draw ten to
+                          fifteen buttons here -- Reissue and Revoke on every row,
+                          plus Restore / Resume / Forget on the rows that have
+                          them -- all before the operator had picked a host. Every
+                          action survives, with the same wording and the same
+                          tooltip, one click inside the row it belongs to.
+                          Restore and Resume stay OUT of the menu: both mean "this
+                          host is in a bad state and here is the way out", they
+                          only appear on a host that is in that state, and a
+                          recovery you have to go looking for is the wrong kind of
+                          tidy. */}
                       <span className="he-host-actions" style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
                         {a.revoked &&
                           <button className="btn ghost sm" title="Un-revoke in place, keeping the existing secret — the still-installed agent resumes immediately (no re-enroll)" onClick={(e) => restoreHost(a, e)}>Restore</button>}{" "}
                         {!a.revoked && a.integrity_quarantined &&
                           <button className="btn ghost sm" title="Rebaseline: clear the quarantine and resume dispatch (use after a legitimate change)" onClick={(e) => resumeHost(a, e)}>Resume</button>}
-                        {!a.revoked && !a.ssh_only &&
-                          <button className="btn ghost sm" title="Mint a single-use token bound to THIS host to re-enroll it after a reinstall that wiped its agent secret (a plain token can't re-bind an existing host)" onClick={(e) => reissueHost(a, e)}>Reissue</button>}
-                        {!a.revoked && !a.ssh_only &&
-                          <button className="btn outline-danger sm" title="Hard lock-out: revoke this agent's secret until re-enrolled" onClick={(e) => revokeHost(a, e)}>Revoke</button>}
-                        {a.ssh_only &&
-                          <button className="btn outline-danger sm"
-                                  title="Remove this Controller's SSH record for the host. Nothing on the host is touched, and nothing else is removed — this is the one record that was making the host count as managed."
-                                  onClick={(e) => forgetSshHost(a, e)}>Forget</button>}
+                        <RowMenu items={[
+                          !a.revoked && !a.ssh_only && {
+                            label: "Reissue enroll token",
+                            title: "Mint a single-use token bound to THIS host to re-enroll it after a reinstall that wiped its agent secret (a plain token can't re-bind an existing host)",
+                            onClick: (e) => reissueHost(a, e) },
+                          !a.revoked && !a.ssh_only && {
+                            label: "Revoke agent", danger: true,
+                            title: "Hard lock-out: revoke this agent's secret until re-enrolled",
+                            onClick: (e) => revokeHost(a, e) },
+                          a.ssh_only && {
+                            label: "Forget SSH record", danger: true,
+                            title: "Remove this Controller's SSH record for the host. Nothing on the host is touched, and nothing else is removed — this is the one record that was making the host count as managed.",
+                            onClick: (e) => forgetSshHost(a, e) },
+                        ]} />
                       </span>
                     </label>
                   ))}
@@ -768,6 +803,14 @@ export default function HostEnrollment() {
             })}
           </div>
           <div className="he-footer">
+            {/* ONLY WHEN THERE IS A SELECTION. Three red buttons with three
+                near-synonymous verbs -- Disenroll, Force Delete, Revoke -- sat
+                permanently across the bottom, greyed out, for an operator who had
+                checked nothing and was being asked to tell them apart anyway.
+                They appear when they can act and are gone the rest of the time.
+                Pause Enrollment stays put: it is a fleet-wide brake, not an
+                action on the selection, which is also why it reads differently. */}
+            {checked.length > 0 && (
             <div className="he-footer-actions">
               <button className="btn danger sm" onClick={disenrollChecked} disabled={!!busy || checked.length === 0}>Disenroll Host(s)</button>
               <button className="btn outline-danger sm" onClick={forceDeleteChecked} disabled={!!busy || checked.length === 0}
@@ -780,6 +823,7 @@ export default function HostEnrollment() {
               </button>
               <span className="he-checked">{checked.length} checked</span>
             </div>
+            )}
             <button className={"btn sm he-pause " + (enrollPaused ? "" : "outline-danger")} onClick={toggleEnrollPause}
                     disabled={!!busy}
                     title="Stop the controller accepting any new enrollments — the emergency brake for a runaway that re-appears faster than you can delete it. Existing agents keep running.">
@@ -809,22 +853,43 @@ export default function HostEnrollment() {
                 <option value="">(unassigned)</option>
                 {envs.map((e) => <option key={e} value={e}>{e}</option>)}
               </select>
-              <button className="btn sm" onClick={assignEnvironment}>Set Environment</button>
+              {/* "Set Environment applies to 0 checked host(s)." was on screen
+                  permanently, beside a button that could not do anything. A
+                  control that needs a selection appears when there is one, and
+                  then says how many hosts it will touch -- which is the only
+                  moment that number is worth reading. Creating and removing an
+                  environment need no hosts, so they stay put. */}
+              {checked.length > 0 && (
+                <>
+                  <button className="btn sm" onClick={assignEnvironment}>
+                    Set environment on {checked.length} host(s)
+                  </button>
+                </>
+              )}
               <button className="btn ghost sm" onClick={removeEnvironment}
                       disabled={!assignEnv}
                       title="Delete the selected environment (must have no hosts assigned)">Remove environment</button>
-              <span className="faint">Set Environment applies to {checked.length} checked host(s).</span>
             </div>
           </fieldset>
 
           <fieldset className="tool-group-box"><legend>Sudo policy</legend>
-            <div className="section-title" style={{ marginTop: 0 }}>For the checked host(s) — {checked.length} selected</div>
-            <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-              <button className="btn sm" disabled={checked.length === 0} onClick={() => setSudo(true)}>Requires Password</button>
-              <button className="btn sm" disabled={checked.length === 0} onClick={() => setSudo(false)}>Passwordless (NOPASSWD)</button>
-            </div>
+            {/* Same again: a heading reading "— 0 selected" over two dead
+                buttons is two thirds of this panel doing nothing most of the
+                time. The environment default below it works with no selection
+                at all, so that half is always here. */}
+            {checked.length > 0 && (
+              <>
+                <div className="section-title" style={{ marginTop: 0 }}>For the {checked.length} checked host(s)</div>
+                <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <button className="btn sm" onClick={() => setSudo(true)}>Requires Password</button>
+                  <button className="btn sm" onClick={() => setSudo(false)}>Passwordless (NOPASSWD)</button>
+                </div>
+              </>
+            )}
 
-            <div className="section-title">For an entire environment (new hosts inherit this)</div>
+            <div className="section-title" style={checked.length === 0 ? { marginTop: 0 } : undefined}>
+              For an entire environment (new hosts inherit this)
+            </div>
             <div className="row" style={{ flexWrap: "wrap", gap: 8, alignItems: "center" }}>
               <select value={sudoEnv} onChange={(e) => setSudoEnv(e.target.value)} style={{ maxWidth: 200 }}>
                 <option value="">Choose environment…</option>

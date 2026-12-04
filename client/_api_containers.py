@@ -22,6 +22,26 @@ _VIRSH = (
     # "List VMs" silently returns nothing. Pin the system instance unless an
     # operator has explicitly set a URI in the agent's own environment.
     ': "${LIBVIRT_DEFAULT_URI:=qemu:///system}"; export LIBVIRT_DEFAULT_URI; '
+    # POLKIT CANNOT ANSWER A DISPATCHED COMMAND. Reported from the console's
+    # Virtual Machines tab, where every button came back with:
+    #
+    #   error: failed to connect to the hypervisor
+    #   error: authentication unavailable: no polkit agent available to
+    #          authenticate action 'org.libvirt.unix.manage'
+    #
+    # libvirt lets root, and members of the `libvirt` group, open qemu:///system
+    # directly. Anyone else it refers to polkit -- which, in an agent's
+    # non-interactive shell, has nothing to ask and nobody to ask it. So the
+    # whole tab failed against a host whose libvirt was perfectly healthy, and
+    # explained itself in libvirt's words rather than in terms of the thing that
+    # is actually wrong.
+    #
+    # Every command below calls `virsh` bare, so ONE shell function fixes all of
+    # them without touching a call site. It probes once, falls back to
+    # passwordless sudo where the host allows it, and otherwise stops with a
+    # sentence naming the fix -- rather than letting each button fail on its own
+    # with two lines of libvirt. `command virsh` is what stops it recursing.
+    + '_vprobe=$(command virsh version 2>&1); _vst=$?; _vrun() { command virsh "$@"; }; if [ "$_vst" -ne 0 ]; then   if command -v sudo >/dev/null 2>&1 && sudo -n env LIBVIRT_DEFAULT_URI="$LIBVIRT_DEFAULT_URI" virsh version >/dev/null 2>&1; then     _vrun() { sudo -n env LIBVIRT_DEFAULT_URI="$LIBVIRT_DEFAULT_URI" virsh "$@"; };   elif printf \'%s\' "$_vprobe" | grep -qiE \'polkit|authentication unavailable|org\\.libvirt\\.unix\'; then     echo "This agent cannot manage libvirt on this host: its account is not root and not in the libvirt group, so libvirt referred the connection to polkit -- and a dispatched command has nothing to answer polkit with. Add the agent\'s account to the libvirt group on this host (usermod -aG libvirt <account>) and restart the agent so the new membership takes effect, or give it passwordless sudo for virsh." >&2;     exit 1;   fi; fi; virsh() { _vrun "$@"; }; '
 )
 
 _CONTAINER_ACTIONS = {"start", "stop", "restart", "rm", "pause", "unpause"}

@@ -52,14 +52,32 @@ def _fake_virsh(tmp_path, domains):
     return bin_dir, log
 
 
+def _actions(log):
+    """What the fake virsh was told to DO, with the connectivity probe removed.
+
+    Dispatched commands run as the agent's own account, and libvirt refers any
+    caller that is neither root nor in the libvirt group to polkit -- which a
+    non-interactive shell cannot answer. The preamble therefore asks once, up
+    front, whether it can reach the hypervisor at all, so that failure is
+    reported once with the remedy in it instead of once per domain.
+
+    `virsh version` is that question. It is not an action on a VM, and these
+    tests are about which VMs were acted on, so it is dropped here -- in one
+    place -- rather than written into every expectation in the file.
+    """
+    if not log.exists():
+        return []
+    return [a for a in log.read_text().split("\n")
+            if a.strip() and a.split()[0] != "version"]
+
+
 def _run(tmp_path, domains, action, names):
     from client import _api_containers as c
     bin_dir, log = _fake_virsh(tmp_path, domains)
     cmd = c.cmd_vm_action(action, names)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     p = subprocess.run([SH, "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
-    acted = log.read_text().split("\n") if log.exists() else []
-    return p.returncode, p.stdout + p.stderr, [a for a in acted if a.strip()]
+    return p.returncode, p.stdout + p.stderr, _actions(log)
 
 
 @pytest.mark.skipif(not SH, reason="no sh on this machine")
@@ -132,7 +150,7 @@ def test_one_failing_domain_does_not_abort_the_rest(tmp_path):
     env = {**os.environ, "PATH": f"{b}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     r = subprocess.run([SH, "-c", c.cmd_vm_action("shutdown", "all")],
                        capture_output=True, text=True, env=env, timeout=60)
-    acted = [x for x in log.read_text().split("\n") if x.strip()] if log.exists() else []
+    acted = _actions(log)
     assert acted == ["shutdown a-1", "shutdown z-1"], \
         f"the failure in the middle stopped the loop: {acted}"
     assert r.returncode != 0, "a failed domain was reported as a clean run"
@@ -338,7 +356,7 @@ def test_asking_about_three_vms_asks_about_three(tmp_path):
     cmd = c.cmd_vm_info("web-1 db-1 cache-1")
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     p = subprocess.run([SH, "-c", cmd], capture_output=True, text=True, env=env, timeout=60)
-    acted = [a for a in log.read_text().split("\n") if a.strip()] if log.exists() else []
+    acted = _actions(log)
     assert p.returncode == 0, p.stdout + p.stderr
     assert acted == ["dominfo web-1", "dominfo db-1", "dominfo cache-1"], acted
 
@@ -352,7 +370,7 @@ def test_vm_info_skips_the_vms_this_host_does_not_have(tmp_path):
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     p = subprocess.run([SH, "-c", c.cmd_vm_info("web-1 elsewhere-1")],
                        capture_output=True, text=True, env=env, timeout=60)
-    acted = [a for a in log.read_text().split("\n") if a.strip()] if log.exists() else []
+    acted = _actions(log)
     assert acted == ["dominfo web-1"], acted
     assert "not on this host: elsewhere-1" in p.stdout
     assert p.returncode == 0, "it had one of them, so it is not a failure"

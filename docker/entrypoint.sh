@@ -32,13 +32,46 @@ if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
   for ip in $(hostname -i 2>/dev/null || true); do
     case "$ip" in *:*) SAN="$SAN,IP:$ip";; *.*) SAN="$SAN,IP:$ip";; esac
   done
-  # operator-supplied public hostnames / IPs
-  if [[ -n "${SYSIBLE_CONTROLLER_HOSTNAMES:-}" ]]; then
-    IFS=',' read -ra _extra <<< "$SYSIBLE_CONTROLLER_HOSTNAMES"
+  # OPERATOR-SUPPLIED ADDRESSES, FROM EITHER VARIABLE.
+  #
+  # Two env vars have always meant "the address agents actually reach this
+  # controller at", read by different halves of the product:
+  #
+  #   SYSIBLE_CONTROLLER_HOSTNAMES  only here, for this cert's SAN
+  #   SYSIBLE_CONTROLLER_ADDR       only in the backend, for what agent
+  #                                 bundles advertise (agent_bundle._advertised_addr)
+  #
+  # Both default to empty in docker-compose.yml. Set ADDR and not HOSTNAMES --
+  # the natural thing to do, since ADDR is what the console talks about -- and
+  # every agent is told to dial an address this certificate does not cover. The
+  # agent then fails verification forever, which reads as "the agent will not
+  # check in" and cost a fleet several rounds of re-copying certs that could
+  # never have worked. Reading both means setting either one is enough.
+  for _src in "${SYSIBLE_CONTROLLER_HOSTNAMES:-}" "${SYSIBLE_CONTROLLER_ADDR:-}"; do
+  if [[ -n "$_src" ]]; then
+    IFS=',' read -ra _extra <<< "$_src"
     for h in "${_extra[@]}"; do
       h="$(echo "$h" | xargs)"; [[ -z "$h" ]] && continue
+      # Strip a scheme/port if the operator pasted a URL into ADDR.
+      h="${h#*://}"; h="${h%%/*}"; h="${h%%:[0-9]*}"
+      [[ -z "$h" ]] && continue
+      case ",$SAN," in *",IP:$h,"*|*",DNS:$h,"*) continue;; esac
       if [[ "$h" =~ ^[0-9.]+$ || "$h" == *:* ]]; then SAN="$SAN,IP:$h"; else SAN="$SAN,DNS:$h"; fi
     done
+  fi
+  done
+  # A CONTAINER WITH NO ADVERTISED ADDRESS CANNOT SERVE ANY REMOTE AGENT, and
+  # said nothing about it. The SAN is then localhost, 127.0.0.1, the container
+  # hostname and a 172.x bridge address -- none of which a managed host can
+  # either route to or verify. Better to say it once, loudly, at the only moment
+  # anyone is reading this log.
+  if [[ -z "${SYSIBLE_CONTROLLER_HOSTNAMES:-}" && -z "${SYSIBLE_CONTROLLER_ADDR:-}" ]]; then
+    log "WARNING: neither SYSIBLE_CONTROLLER_ADDR nor SYSIBLE_CONTROLLER_HOSTNAMES is set."
+    log "WARNING: this certificate covers only localhost and this container's own"
+    log "WARNING: addresses, so NO remote agent will be able to verify it. Set"
+    log "WARNING: SYSIBLE_CONTROLLER_ADDR to the address agents dial (the Docker"
+    log "WARNING: host's LAN IP or DNS name), then regenerate the certificate from"
+    log "WARNING: Settings -> TLS and re-trust the agents."
   fi
   log "certificate SAN: $SAN"
   openssl req -x509 -newkey rsa:2048 -nodes \

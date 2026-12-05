@@ -16,8 +16,8 @@ Configuration (env vars, all optional except the token on first run):
   SYSIBLE_POLL_INTERVAL    Seconds between heartbeats/command polls when idle (default 1.5) -
                            a queued command is picked up on the very next poll, so this is
                            the main knob on "how long after I click Run does the agent notice"
-  SYSIBLE_CA_CERT          Path to the controller's TLS cert, copied from its
-                           $BASE/certs/server.crt, for pinned verification
+  SYSIBLE_CA_CERT          Path to the controller's TRUST ANCHOR, copied from its
+                           $BASE/certs/trust.crt, for pinned verification
                            (default /etc/sysible/controller.crt)
 
 The token may also be passed as the first CLI argument, e.g.:
@@ -211,7 +211,8 @@ _CONN_HINTS = (
     ("certificate verify failed",
      "TLS verification failed against the pinned controller cert at {pin}"
      " - the controller's certificate has changed, or does not cover this address. "
-     "Re-copy certs/server.crt from the controller to that path."),
+     "Re-copy certs/trust.crt from the controller to that path (certs/server.crt "
+     "on a controller old enough not to have trust.crt), then restart this agent."),
     ("hostname mismatch",
      "the controller's certificate does not name this address. Dial the controller "
      "by a name/IP its cert covers, or re-issue the cert for it."),
@@ -381,13 +382,28 @@ FB_EXCLUDE = _fb_env("EXCLUDE", ":".join([
 
 # =========================================================
 # TLS
-# The controller's cert is self-signed (LAN-only, no public domain),
-# so verification means pinning that specific cert rather than
-# trusting any CA - or, worse, disabling verification entirely. Copy
-# the controller's $BASE/certs/server.crt to this host once (e.g. via
-# scp, the same one-time step as distributing the enrollment token)
-# and either leave it at the default path below or point
-# SYSIBLE_CA_CERT at wherever it landed.
+# The controller is not on a public domain, so verification means
+# pinning what IT says to pin rather than trusting any CA - or, worse,
+# disabling verification entirely.
+#
+# WHAT TO COPY IS trust.crt, NOT server.crt. backend/tls_manager.py
+# keeps both: server.crt is the leaf the controller serves, trust.crt
+# is "what gets copied out to clients/agents for pinning". On a
+# controller using a local CA they are DIFFERENT -- trust.crt is the
+# CA -- and that difference is the whole point: pin the CA and a leaf
+# rotation stops stranding every agent in the fleet. Pin the leaf and
+# the next rotation breaks them all again, which is what this file
+# used to tell operators to do. Only on a plain self-signed controller
+# are the two the same file, and on one old enough to predate
+# trust.crt, server.crt is the right fallback.
+#
+# backend/agent_bundle.py already gets this right: _trust_cert_path()
+# ships trust.crt and falls back to server.crt, so a bundle-installed
+# agent is correct and only a hand-copied one was at risk.
+#
+# Copy it once (e.g. via scp, the same one-time step as distributing
+# the enrollment token) and either leave it at the default path below
+# or point SYSIBLE_CA_CERT at wherever it landed.
 # =========================================================
 _CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", "/etc/sysible/controller.crt")
 
@@ -415,7 +431,7 @@ elif CONTROLLER.startswith("https://"):
     # keeps retrying, so it recovers as soon as the cert is delivered (bundle/scp).
     print(
         f"[agent] no pinned controller cert at {_CA_CERT_FILE} - refusing to connect "
-        "without pinning. Copy the controller's certs/server.crt there (it ships in "
+        "without pinning. Copy the controller's certs/trust.crt there (it ships in "
         "the enrollment bundle) or set SYSIBLE_CA_CERT; set SYSIBLE_ALLOW_SYSTEM_CA=1 "
         "only if you deliberately trust the system CA store."
     )

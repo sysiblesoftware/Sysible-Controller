@@ -265,6 +265,7 @@ export const api = {
   tlsInfo: () => req("/api/tls-info"),
   trustCertUrl: () => apiUrl("/api/trust-certificate"),
   regenerateSelfSignedCert: () => req("/api/tls-regenerate-self-signed", { method: "POST" }),
+  repairAgentTrust: (body) => req("/api/repair-agent-trust", { method: "POST", body }),
   installCertificate: (certFile, keyFile, chainFile) => {
     const fd = new FormData();
     fd.append("cert", certFile);

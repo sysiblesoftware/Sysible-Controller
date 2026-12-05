@@ -516,6 +516,17 @@ def regenerate_self_signed_cert():
     return _request("POST", "/controller-config/tls/regenerate-self-signed", timeout=30)
 
 
+def repair_agent_trust(username: str, password: str, hosts=None,
+                       relay: str = None, restart_agent: bool = True):
+    """Push the current trust anchor to every enrolled agent over SSH and restart
+    them. Long timeout: this is one SSH session per host, in series."""
+    body = {"username": username, "password": password,
+            "hosts": list(hosts or []), "restart_agent": bool(restart_agent)}
+    if relay:
+        body["relay"] = relay
+    return _request("POST", "/remote/repair-trust", json=body, timeout=600)
+
+
 def migrate_agents(new_url: str, host_ids):
     """Same-identity migration: re-point the given agents at a NEW controller address
     (shared-database failover / IP change / DNS cutover). The controller enqueues a

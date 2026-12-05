@@ -53,6 +53,7 @@ from backend.auth import require_superuser
 from backend.models.remote_models import (
     AddHostRequest,
     EnrollSSHRequest,
+    RepairTrustRequest,
     ExecRequest,
     TerminalResizeRequest,
     TerminalWriteRequest,
@@ -1251,6 +1252,195 @@ def _log_enrollment(request, body, outcome, detail):
                      note, f"ssh {getattr(body, 'username', '?')}@{target}")
     except Exception as exc:                                  # noqa: BLE001
         print(f"[controller] could not log the enrollment attempt: {exc}")
+
+
+# How long one host gets. Short: this is a file copy and a service restart, and
+# a fleet-wide button must not be held up for minutes by one wedged box.
+_REPAIR_TIMEOUT_S = 90
+
+
+def _agent_pin_path() -> str:
+    """Where the agent reads its pinned anchor, taken from the module that
+    INSTALLS it rather than written out again here.
+
+    Two modules each keeping their own copy of one path is the exact fault that
+    made a containerised controller ship the wrong trust anchor for months, so
+    this one is imported."""
+    from backend.agent_bundle import _CERT_INSTALL_PATH
+    return _CERT_INSTALL_PATH
+
+
+def _repair_one(target: str, body: RepairTrustRequest, anchor: bytes,
+                controller_url: str) -> dict:
+    """Push the trust anchor to one host, restart its agent, and PROVE it worked.
+
+    The proof is the point. Writing a file and restarting a service tells you
+    the file was written and the service restarted -- which is exactly what was
+    reported as done, several times, while the fleet stayed down. So the last
+    step asks OpenSSL, on the host, whether the anchor it now holds actually
+    verifies the controller it is about to dial. That is the question the
+    operator has.
+    """
+    import secrets
+
+    out = {"host": target, "ok": False, "stage": "connect", "detail": ""}
+    client = None
+    try:
+        client = _new_ssh_client()
+        _ssh_connect(client, target, proxy=body.relay,
+                     username=body.username, password=body.password,
+                     timeout=20, allow_agent=False, look_for_keys=False)
+    except Exception as exc:                                   # noqa: BLE001
+        out["detail"] = f"could not connect: {exc}"
+        if client is not None:
+            try: client.close()
+            except Exception: pass
+        return out
+
+    try:
+        # Staged in /tmp then moved with install(1): a half-written anchor at the
+        # pinned path would take the agent down rather than fix it, and this file
+        # is the one thing standing between the agent and the controller.
+        out["stage"] = "copy"
+        tmp = f"/tmp/.sysible-trust-{secrets.token_hex(8)}.crt"
+        try:
+            sftp = client.open_sftp()
+        except Exception as exc:                               # noqa: BLE001
+            out["detail"] = f"SFTP is not available: {exc}"
+            return out
+        try:
+            with sftp.file(tmp, "wb") as fh:
+                fh.write(anchor)
+            sftp.chmod(tmp, 0o600)
+        finally:
+            try: sftp.close()
+            except Exception: pass
+
+        q_tmp = shlex.quote(tmp)
+        q_pin = shlex.quote(_agent_pin_path())
+        q_url = shlex.quote(controller_url)
+        steps = [
+            # Refuse to install anything that is not a certificate. The same
+            # mistake by hand -- a failed download writing an error body over the
+            # anchor -- is what made one host's failure unreadable.
+            f"grep -q 'BEGIN CERTIFICATE' {q_tmp}",
+            f"install -D -m 0644 {q_tmp} {q_pin}",
+        ]
+        if body.restart_agent:
+            steps.append("systemctl restart sysible-agent")
+        # THE PROOF: does the anchor now on disk verify the controller on the
+        # wire, from this host? -verify_return_error turns a verification failure
+        # into a non-zero exit instead of a line in the middle of the output.
+        steps.append(
+            f"openssl s_client -connect {q_url} -CAfile {q_pin} "
+            f"-verify_return_error -brief </dev/null"
+        )
+        run = " && ".join(steps) + f"; rc=$?; rm -f {q_tmp}; exit $rc"
+        needs_sudo = (body.username or "").strip() != "root"
+        if needs_sudo:
+            run = f"sudo -S -p '' bash -lc {shlex.quote(run)}"
+
+        out["stage"] = "install"
+        stdin, stdout, stderr = client.exec_command(run, timeout=_REPAIR_TIMEOUT_S)
+        if needs_sudo:
+            stdin.write((body.password or "") + "\n")
+            stdin.flush()
+        text = (stdout.read().decode(errors="replace")
+                + stderr.read().decode(errors="replace"))
+        rc = stdout.channel.recv_exit_status()
+        tail = "\n".join([ln for ln in text.splitlines() if ln.strip()][-8:])
+        if rc == 0:
+            out.update(ok=True, stage="verified",
+                       detail="anchor installed and verified against the controller"
+                              + (", agent restarted" if body.restart_agent else ""))
+        else:
+            out["detail"] = f"exited {rc}: {tail or '(no output)'}"
+        return out
+    except Exception as exc:                                   # noqa: BLE001
+        out["detail"] = f"{out['stage']} failed: {exc}"
+        return out
+    finally:
+        try: client.close()
+        except Exception: pass
+
+
+@router.post("/repair-trust", dependencies=[Depends(require_superuser)])
+def repair_trust(body: RepairTrustRequest):
+    """Put every stranded agent back on the air from one set of credentials.
+
+    Asked for as "1 button click with creds to get everything back online",
+    after a certificate rotation left a fleet unable to verify the controller and
+    the only cure on offer was copying a file onto each host by hand.
+
+    IT REFUSES BEFORE IT FANS OUT when the controller's own certificate cannot
+    be verified at the address agents are told to dial. That check is the whole
+    lesson of the incident this was built for: a containerised controller issues
+    its certificate from the container's hostname and bridge IP, agents dial the
+    Docker host's address, and no trust anchor on earth bridges that gap.
+    Pushing one to forty hosts would have reported forty successes and changed
+    nothing. Better to decline and name the fix.
+    """
+    from backend import db, tls_manager
+    from backend.agent_bundle import resolve_controller_addresses
+    from backend.db import get_controller_config
+
+    try:
+        anchor = tls_manager.trust_bundle_bytes()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if b"BEGIN CERTIFICATE" not in anchor:
+        raise HTTPException(
+            status_code=500,
+            detail="This controller's own trust anchor is not a PEM certificate. "
+                   "Regenerate it from Settings -> TLS before pushing it anywhere.")
+
+    cfg = get_controller_config()
+    addresses = list(resolve_controller_addresses(cfg))
+    advertised = addresses[0] if addresses else ""
+    ok, why, san = tls_manager.serves_address(advertised)
+    if not ok:
+        raise HTTPException(status_code=409, detail=why)
+
+    port = cfg.get("port") or 9000
+    controller_url = f"{advertised}:{port}"
+
+    roster = [a for a in db.list_agents() if not a.get("revoked")]
+    wanted = {h.strip().lower() for h in (body.hosts or []) if h.strip()}
+    if wanted:
+        roster = [a for a in roster
+                  if str(a.get("host_id", "")).lower() in wanted
+                  or str(a.get("hostname", "")).lower() in wanted]
+        if not roster:
+            raise HTTPException(status_code=404,
+                                detail="None of the named hosts are enrolled agents.")
+    if not roster:
+        raise HTTPException(
+            status_code=400,
+            detail="There are no enrolled agents to repair. Enroll a host first.")
+
+    results = []
+    for agent in roster:
+        # The address the controller already knows for this host; its name is the
+        # fallback, resolved the way everything else here resolves one.
+        target = (agent.get("ip") or "").strip() or (agent.get("hostname") or "").strip()
+        if not target:
+            results.append({"host": agent.get("hostname") or agent.get("host_id"),
+                            "ok": False, "stage": "resolve",
+                            "detail": "no address or name on record for this agent"})
+            continue
+        r = _repair_one(target, body, anchor, controller_url)
+        r["hostname"] = agent.get("hostname")
+        results.append(r)
+
+    repaired = [r for r in results if r["ok"]]
+    return {
+        "controller": controller_url,
+        "certificate_covers": san,
+        "attempted": len(results),
+        "repaired": len(repaired),
+        "failed": len(results) - len(repaired),
+        "results": results,
+    }
 
 
 @router.post("/enroll-ssh", dependencies=[Depends(require_superuser)])

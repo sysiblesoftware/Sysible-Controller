@@ -383,6 +383,78 @@ def trust_bundle_bytes() -> bytes:
     return TRUST_FILE.read_bytes()
 
 
+def served_san_names() -> list:
+    """Every name and IP the CURRENT leaf is valid for, as plain strings.
+
+    Read off the certificate rather than off the config: the config says what
+    the controller was told to call itself, and this says what it can actually
+    prove. Those disagreeing is the whole fault described in
+    serves_address() below."""
+    if not CERT_FILE.exists():
+        return []
+    try:
+        leaf = _load_cert(CERT_FILE.read_bytes())
+        ext = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    except Exception:
+        return []
+    out = []
+    try:
+        out += list(ext.value.get_values_for_type(x509.DNSName))
+    except Exception:
+        pass
+    try:
+        out += [str(ip) for ip in ext.value.get_values_for_type(x509.IPAddress)]
+    except Exception:
+        pass
+    return out
+
+
+def serves_address(address: str) -> tuple:
+    """(ok, reason, san) - can an agent dialling `address` verify this cert?
+
+    THE QUESTION NOBODY WAS ASKING, and the reason a fleet spent several rounds
+    re-copying trust anchors that could never have worked.
+    
+    A containerised controller generates its cert from the container's own
+    hostname and bridge IP. The address agents dial is the DOCKER HOST's, which
+    the container cannot see. So the anchor on the host was correct, the pin
+    matched, and verification still failed - because the certificate was never
+    issued for the address in the URL. Pushing a trust anchor cannot fix that,
+    and anything that pushes one should say so instead of succeeding and leaving
+    the fleet exactly as broken.
+
+    Compared the way TLS compares it: an exact match for an IP, and for a name
+    either an exact match or a single leading wildcard label.
+    """
+    addr = (address or "").strip()
+    # Tolerate an address pasted as a URL - that is how the console shows it.
+    if "://" in addr:
+        addr = addr.split("://", 1)[1]
+    addr = addr.split("/")[0]
+    if addr.count(":") == 1:          # host:port, not an IPv6 literal
+        addr = addr.rsplit(":", 1)[0]
+    addr = addr.strip("[]")
+    san = served_san_names()
+    if not addr:
+        return (False, "No controller address is configured, so there is nothing "
+                       "to check the certificate against.", san)
+    if not san:
+        return (False, "The controller's certificate carries no subjectAltName at "
+                       "all, so no client can verify it by address or name.", san)
+    for entry in san:
+        if entry == addr:
+            return (True, "", san)
+        if entry.startswith("*.") and "." in addr and addr.split(".", 1)[1] == entry[2:]:
+            return (True, "", san)
+    return (False,
+            f"The controller's certificate is not valid for {addr}, which is the "
+            f"address agents are told to dial. It covers: {', '.join(san)}. "
+            f"Refreshing a trust anchor cannot fix this - the certificate has to "
+            f"be reissued for {addr} (Settings -> TLS -> Regenerate, after "
+            f"setting SYSIBLE_CONTROLLER_ADDR on a containerised controller).",
+            san)
+
+
 def restart_backend(delay_seconds: float = 1.5):
     """Restarts the sysible-backend systemd service so uvicorn picks up
     the newly-installed cert/key - it only reads --ssl-certfile/

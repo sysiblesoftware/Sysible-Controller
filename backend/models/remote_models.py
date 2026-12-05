@@ -1,5 +1,5 @@
 import re
-from typing import Optional
+from typing import List, Optional
 
 from pydantic import BaseModel, field_validator
 
@@ -62,6 +62,31 @@ class ExecRequest(BaseModel):
     description: Optional[str] = None  # human label for the activity log
     log: bool = True  # False for background/internal reads (e.g. user-list sync)
     become_password: Optional[str] = None  # admin's sudo password for password-sudo hosts (RAM only)
+
+
+class RepairTrustRequest(BaseModel):
+    """One set of credentials, every stranded agent put back on the air.
+
+    Asked for as "there should be a way to do this with a button click since I
+    have ssh credentials to all hosts. 1 button click with creds to get
+    everything back online", after a cert rotation left a fleet unable to verify
+    the controller and the only documented cure was to copy a file onto each
+    host by hand.
+    """
+    username: str = "root"
+    password: str
+    # Empty means EVERY enrolled agent. Named hosts (host_id or hostname) let an
+    # operator retry just the ones that failed, without touching the rest.
+    hosts: List[str] = []
+    relay: Optional[str] = None      # reach the fleet through a jump box
+    # Restarting an agent is a visible act on someone's machine, so it is the
+    # caller's choice. Off still rewrites the anchor, which the agent picks up on
+    # its own next restart.
+    restart_agent: bool = True
+
+    @field_validator("username")
+    @classmethod
+    def _v_user(cls, v): return _validate(_SSH_LOGIN_RE, v, "username")
 
 
 class EnrollSSHRequest(BaseModel):

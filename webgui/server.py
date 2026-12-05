@@ -3887,6 +3887,27 @@ def regenerate_self_signed(request: Request, user: str = Depends(require_superus
     return _wrap(lambda: _as_admin(request, lambda: api.regenerate_self_signed_cert()))
 
 
+class RepairTrustBody(BaseModel):
+    username: str = "root"
+    password: str
+    hosts: list = []
+    relay: str = None
+    restart_agent: bool = True
+
+
+@app.post("/api/repair-agent-trust")
+def repair_agent_trust(body: RepairTrustBody, request: Request,
+                       user: str = Depends(require_superuser_session)):
+    """Re-trust every enrolled agent from one set of SSH credentials.
+
+    Superuser-only, and the credentials are passed straight through -- nothing
+    here stores them. The controller refuses the whole operation when its own
+    certificate cannot be verified at the address agents dial, which is the one
+    case where pushing an anchor to the entire fleet changes nothing."""
+    return _wrap(lambda: _as_admin(request, lambda: api.repair_agent_trust(
+        body.username, body.password, body.hosts, body.relay, body.restart_agent)))
+
+
 class MigrateAgentsBody(BaseModel):
     new_url: str = ""
     host_ids: list[str] = []

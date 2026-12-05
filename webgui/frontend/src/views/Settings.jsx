@@ -315,7 +315,10 @@ function ControllerCfg() {
   const [cfg, setCfg] = useState(null);
   const [ver, setVer] = useState(null);
   const [err, setErr] = useErr(); const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
-  const [armRegen, setArmRegen] = useState(false);
+  const [armRegen, setArmRegen] = useState(false)
+  const [repairOpen, setRepairOpen] = useState(false)
+  const [repairUser, setRepairUser] = useState("root")
+  const [repairPw, setRepairPw] = useState("");
   useEffect(() => { api.controllerConfig().then(setCfg).catch((e) => setErr(e.message)); }, []);
   useEffect(() => { api.controllerVersion().then(setVer).catch(() => {}); }, []);
   if (!cfg) return <div className="empty"><span className="spin" /></div>;
@@ -414,6 +417,45 @@ function ControllerCfg() {
             } catch (e) { setErr(e.message || "Regeneration failed."); }
             finally { setBusy(false); }
           }}>{busy ? <span className="spin" /> : (armRegen ? "Confirm regenerate" : "Regenerate self-signed cert")}</button>
+        {/* THE STEP THAT USED TO BE MANUAL, AND THEREFORE DIDN'T HAPPEN.
+            Regenerating invalidates every pinned copy in the fleet, and the old
+            instruction was to re-download the bundle or copy trust.crt onto each
+            host by hand. Asked for as "1 button click with creds to get
+            everything back online".
+            Credentials are typed here and passed straight through -- the console
+            never stores them, and the controller refuses the whole operation if
+            its own certificate cannot be verified at the address agents dial,
+            which is the one case where pushing an anchor fleet-wide fixes
+            nothing. */}
+        <button className="btn ghost" disabled={busy}
+          title="Push the current trust anchor to every enrolled agent over SSH, restart them, and verify each one can now verify this controller."
+          onClick={() => { setErr(""); setMsg(""); setRepairOpen((v) => !v) }}>
+          {repairOpen ? "Cancel re-trust" : "Re-trust all agents\u2026"}
+        </button>
+        {repairOpen && (
+          <div className="row" style={{ gap: 8, alignItems: "flex-end", flexWrap: "wrap", width: "100%" }}>
+            <label>SSH user<input value={repairUser} autoComplete="off"
+              onChange={(e) => setRepairUser(e.target.value)} /></label>
+            <label>SSH password<input type="password" value={repairPw} autoComplete="new-password"
+              onChange={(e) => setRepairPw(e.target.value)} /></label>
+            <button className="btn" disabled={busy || !repairPw}
+              onClick={async () => {
+                setErr(""); setMsg(""); setBusy(true);
+                try {
+                  const r = await api.repairAgentTrust({ username: repairUser, password: repairPw });
+                  // Per host, because "12 of 14" with no names is not actionable.
+                  const bad = (r.results || []).filter((x) => !x.ok)
+                    .map((x) => `${x.hostname || x.host}: ${x.detail}`);
+                  setMsg(`\u2713 Re-trusted ${r.repaired} of ${r.attempted} agents`
+                    + ` against ${r.controller}.`
+                    + (bad.length ? ` Still failing \u2014 ${bad.join("; ")}` : "")
+                    + " Each success was verified on the host, not just written.");
+                  setRepairPw("");
+                } catch (e) { setErr(e.message || "Re-trust failed."); }
+                finally { setBusy(false); }
+              }}>{busy ? <span className="spin" /> : "Re-trust now"}</button>
+          </div>
+        )}
         <button className="btn ghost" disabled={busy}
           title="Re-mint a fresh agent bundle for the CURRENT controller address/port with a new single-use enrollment token, and download it. Use after changing the controller IP or regenerating the cert."
           onClick={async () => {

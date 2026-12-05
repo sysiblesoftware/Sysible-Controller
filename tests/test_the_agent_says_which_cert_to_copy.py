@@ -107,3 +107,55 @@ def test_the_pinned_path_is_the_one_the_bundle_installs_to():
     bundle = BUNDLE.read_text()
     assert '_CERT_INSTALL_PATH = f"{_CERT_INSTALL_DIR}/controller.crt"' in bundle, (
         "the bundle installs the trust anchor somewhere other than controller.crt")
+
+
+# --- the pinned file has to BE a certificate, not merely exist ---------------
+
+def test_the_agent_checks_the_pinned_file_is_a_certificate():
+    """Existence was the only test, and a file that exists is not a trust
+    anchor. A failed download writes the server's error body to the path -- so
+    {"detail":"Missing or invalid API key"} was handed to OpenSSL as a CA, and
+    the operator got a TLS error about the controller's certificate for a
+    problem entirely on their own disk."""
+    src = AGENT.read_text()
+    assert "_looks_like_pem_cert" in src, (
+        "nothing checks the pinned file's contents; os.path.exists is not enough")
+    assert "BEGIN CERTIFICATE" in src, (
+        "the check does not look for a PEM certificate header")
+
+
+def test_a_pinned_file_that_is_not_a_cert_is_recognised():
+    """Run the real predicate, rather than trusting that it reads correctly."""
+    import importlib.util
+    import tempfile
+    src = AGENT.read_text()
+    i = src.index("def _looks_like_pem_cert")
+    j = src.index("\nif (CONTROLLER", i)
+    ns = {}
+    exec(compile(src[i:j], "agent_fragment", "exec"), ns)
+    looks = ns["_looks_like_pem_cert"]
+    with tempfile.TemporaryDirectory() as d:
+        import os as _os
+        good = _os.path.join(d, "good.crt")
+        with open(good, "w") as fh:
+            fh.write("-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----\n")
+        bad = _os.path.join(d, "bad.crt")
+        with open(bad, "w") as fh:
+            fh.write('{"detail":"Missing or invalid API key"}')
+        empty = _os.path.join(d, "empty.crt")
+        open(empty, "w").close()
+        assert looks(good) is True, "a real PEM cert was rejected"
+        assert looks(bad) is False, "a JSON error body was accepted as a cert"
+        assert looks(empty) is False, "an empty file was accepted as a cert"
+        assert looks(_os.path.join(d, "nope.crt")) is False, "a missing file was accepted"
+
+
+def test_the_message_tells_you_to_check_before_installing():
+    """The command that caused this installed the file without looking at it.
+    The message has to break that habit, not just report the symptom."""
+    src = AGENT.read_text()
+    i = src.index("is not a PEM ")
+    msg = src[i:i + 700]
+    assert "openssl x509" in msg, (
+        "the message does not show how to check a cert before installing it")
+    assert "trust.crt" in msg, "the message does not say which file to copy"

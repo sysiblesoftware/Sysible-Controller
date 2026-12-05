@@ -415,7 +415,52 @@ _CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", "/etc/sysible/controller.crt")
 # An operator who *intends* to rely on the public trust store can opt in explicitly
 # with SYSIBLE_ALLOW_SYSTEM_CA=1.
 _ALLOW_SYSTEM_CA = os.getenv("SYSIBLE_ALLOW_SYSTEM_CA", "0").strip().lower() in ("1", "true", "yes", "on")
-if CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE):
+def _looks_like_pem_cert(path) -> bool:
+    """Is the pinned file actually a certificate?
+
+    EXISTENCE WAS THE ONLY CHECK, and a file that exists is not a trust anchor.
+    Walked into while helping an operator refresh a stale pin: the suggested
+    command was
+
+        curl -sk .../trust-bundle -H "X-API-Key: $(cat /opt/sysible/api_key.txt)" \
+             -o /tmp/trust.crt
+        sudo install -m 0644 /tmp/trust.crt /etc/sysible/controller.crt
+
+    run on the MANAGED host, where api_key.txt does not exist -- it lives on the
+    controller. cat failed, curl sent an empty key, the controller answered 401,
+    and `-o` wrote the JSON error body to the file. install then copied that over
+    a working trust anchor, and because nothing here looks inside the file the
+    agent went on offering it to OpenSSL as a CA.
+
+    What an operator then sees is a TLS error about the CONTROLLER's certificate,
+    for a file on their own disk that contains {"detail":"Missing or invalid API
+    key"}. The cause is one `head -c 32` away and the agent was not saying it.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return False
+    return b"-----BEGIN CERTIFICATE-----" in head
+
+
+if (CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE)
+        and not _looks_like_pem_cert(_CA_CERT_FILE)):
+    # Fail closed and SAY WHY. Still pointed at the bad path so requests refuses
+    # rather than quietly falling back to the system store, but the operator now
+    # gets the one sentence that identifies the problem instead of a TLS error
+    # about a certificate that was never involved.
+    print(
+        f"[agent] the pinned controller cert at {_CA_CERT_FILE} is not a PEM "
+        "certificate - it contains no '-----BEGIN CERTIFICATE-----' line. "
+        "Something overwrote it (a failed download writes the error body to the "
+        "file). Copy certs/trust.crt from the controller's install directory "
+        "again and check it with `openssl x509 -in <file> -noout -subject` BEFORE "
+        "installing it.",
+        file=sys.stderr,
+    )
+    _VERIFY = _CA_CERT_FILE
+elif CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE):
     _VERIFY = _CA_CERT_FILE
 elif CONTROLLER.startswith("https://") and _ALLOW_SYSTEM_CA:
     print(

@@ -34,14 +34,36 @@ AGENT_INTEGRITY_SOURCE_FILE = PROJECT_ROOT / "host_agent" / "agent_integrity.py"
 # an agent without it refuses the restore rather than writing a filesystem
 # under live processes.
 AGENT_RESTORE_SOURCE_FILE = PROJECT_ROOT / "host_agent" / "flashback_restore.py"
-CERT_FILE = Path(os.getenv("SYSIBLE_CERT_FILE", str(PROJECT_ROOT / "certs" / "server.crt")))
+# BOTH DERIVE FROM SYSIBLE_CERT_DIR, the way backend/tls_manager.py does, so
+# the module that WRITES these files and the module that READS them cannot end
+# up pointing at different directories.
+#
+# They did. The container sets SYSIBLE_CERT_DIR=/data/certs (a named volume) and
+# SYSIBLE_CERT_FILE=/data/certs/server.crt, but never set SYSIBLE_TRUST_FILE --
+# so tls_manager wrote the trust anchor to /data/certs/trust.crt while this
+# module looked for it at /app/certs/trust.crt, inside the read-only image,
+# where nothing ever put it. _trust_cert_path() then found no trust.crt, took
+# its documented fallback, and shipped the LEAF.
+#
+# Every agent bundle built by a containerised controller therefore pinned
+# server.crt. That is the precise failure trust.crt exists to prevent: the next
+# leaf rotation invalidates every pin in the fleet, which is what stranded a
+# hypervisor's agent on "certificate verify failed" after a cert regen. Silent,
+# because falling back to the leaf is legitimate on a controller that genuinely
+# has no trust.crt and looks identical from here.
+#
+# Deriving both from CERT_DIR removes the class rather than the instance: there
+# is no longer a path that can be set correctly for one file and left wrong for
+# the other. The explicit per-file env vars still win where someone sets them.
+CERT_DIR = Path(os.getenv("SYSIBLE_CERT_DIR", str(PROJECT_ROOT / "certs")))
+CERT_FILE = Path(os.getenv("SYSIBLE_CERT_FILE", str(CERT_DIR / "server.crt")))
 # What new agent bundles should pin as their trust anchor - see
 # backend/tls_manager.py's module docstring. trust.crt is the issuing
 # CA chain when a PKI-issued cert has been installed, or just doesn't
 # exist yet on a controller still running its original self-signed
 # cert (CERT_FILE is its own valid anchor in that case - see
 # _trust_cert_path below).
-TRUST_FILE = Path(os.getenv("SYSIBLE_TRUST_FILE", str(PROJECT_ROOT / "certs" / "trust.crt")))
+TRUST_FILE = Path(os.getenv("SYSIBLE_TRUST_FILE", str(CERT_DIR / "trust.crt")))
 
 BUNDLE_FILENAME = "sysible-agent-bundle.zip"
 

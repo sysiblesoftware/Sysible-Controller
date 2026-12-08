@@ -1526,10 +1526,18 @@ _register(Action(name="vm_names", tool="Containers & VMs", label="List VM names"
     hidden=True, params=[], build=lambda p: api.cmd_list_vm_names()))
 _register(Action(name="vm_action", tool="Containers & VMs", label="Run action",
     params=[Param("action", "Action", type="select",
-                  options=["start", "shutdown", "destroy", "reboot", "suspend", "resume"], default="start",
+                  options=["start", "shutdown", "destroy", "reboot", "suspend", "resume",
+                           "autostart", "autostart-off"], default="start",
                   option_labels={
                       "destroy": "force off (destroy)",
                       "shutdown": "shutdown (graceful)",
+                      # Asked for as "this menu needs an option to make the VMs
+                      # boot at the hypervisor boot". Spelled out, because
+                      # "autostart" alone does not say autostart of WHAT, or
+                      # when -- and it is the only action here that changes what
+                      # happens later rather than what happens now.
+                      "autostart": "start at hypervisor boot (autostart on)",
+                      "autostart-off": "do not start at hypervisor boot (autostart off)",
                   },
                   danger_values={
                       # It does NOT delete the VM -- that is `undefine` -- but
@@ -1543,6 +1551,13 @@ _register(Action(name="vm_action", tool="Containers & VMs", label="Run action",
                   }),
             Param("name", "VM name", type="select-remote", source="vm_names", multi=True,
                   help="pick VMs on the checked hosts, or type names / 'all'")],
+    # autostart is a FLAG, not a power action: it marks the domain so libvirt
+    # starts it when the host boots, and does nothing to the VM right now. It
+    # needs libvirt's own service enabled at boot to mean anything, which the
+    # "prepare host" step does. Terraform does not fight it either -- the
+    # provider's `autostart` is Optional+Computed and SLEP's generated config
+    # never sets it, so an apply records whatever the host has instead of
+    # putting it back.
     build=lambda p: api.cmd_vm_action(_s(p, "action", "start"), _s(p, "name"))))
 # Asked for as "I should be able to delete the VMs from the VM panel". The panel
 # could start, stop, force-off and inspect a VM but never remove one.

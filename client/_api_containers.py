@@ -45,7 +45,16 @@ _VIRSH = (
 )
 
 _CONTAINER_ACTIONS = {"start", "stop", "restart", "rm", "pause", "unpause"}
-_VM_ACTIONS = {"start", "shutdown", "reboot", "destroy", "suspend", "resume"}
+_VM_ACTIONS = {"start", "shutdown", "reboot", "destroy", "suspend", "resume",
+               "autostart", "autostart-off"}
+
+# THE VIRSH WORDS, where they are not simply the action's own name. Turning
+# autostart OFF is `virsh autostart --disable` -- two words -- so the verb sent
+# to the host and the word printed in the output have to part ways. Every other
+# action here happens to be the same string for both, which is why this did not
+# exist before.
+_VM_VERB = {"autostart": "autostart", "autostart-off": "autostart --disable"}
+_VM_SAY = {"autostart-off": "autostart off"}
 
 # A domain that is ALREADY in the state you asked for is not a failure.
 #
@@ -74,18 +83,19 @@ def _vm_step(action: str) -> str:
     """Shell for ONE domain in `$vm`: run it, and tell 'already there' from a
     real error. Written once; both the named-list and the 'all' loop use it."""
     pat, said = _ALREADY.get(action, ("", ""))
-    run = f'out=$(virsh {action} "$vm" 2>&1); st=$?'
+    verb, show = _VM_VERB.get(action, action), _VM_SAY.get(action, action)
+    run = f'out=$(virsh {verb} "$vm" 2>&1); st=$?'
     if not pat:
         return (f'{run}; [ "$st" -eq 0 ] || rc=1; '
-                f'echo "== {action} $vm =="; [ -n "$out" ] && echo "$out"; :')
+                f'echo "== {show} $vm =="; [ -n "$out" ] && echo "$out"; :')
     return (
         f'{run}; '
-        f'if [ "$st" -eq 0 ]; then echo "== {action} $vm =="; '
+        f'if [ "$st" -eq 0 ]; then echo "== {show} $vm =="; '
         f'[ -n "$out" ] && echo "$out"; :; '
         # already in the requested state: say so, and do NOT fail the run
         f'elif printf "%s" "$out" | grep -Eqi {shlex.quote(pat)}; then '
         f'skipped=$((skipped+1)); echo "-- {said}: $vm"; '
-        f'else rc=1; echo "== {action} $vm =="; echo "$out"; fi')
+        f'else rc=1; echo "== {show} $vm =="; echo "$out"; fi')
 
 
 def cmd_container_runtime() -> str:
@@ -186,7 +196,7 @@ def cmd_vm_action(action: str, name: str) -> str:
             'while IFS= read -r vm; do '
             '[ -n "$vm" ] || continue; n=$((n+1)); '
             + _vm_step(action) + '; '
-            f'done; echo "{action}: $n VM(s)'
+            f'done; echo "{_VM_SAY.get(action, action)}: $n VM(s)'
             '$([ "$skipped" -gt 0 ] && echo ", $skipped already there")'
             '$([ "$rc" -ne 0 ] && echo ", some failed")."; exit "$rc"; }'
         )
@@ -213,7 +223,7 @@ def cmd_vm_action(action: str, name: str) -> str:
         # Nothing matched is a failure, not a quiet success: the operator asked
         # for something and this host did none of it.
         f'[ "$n" -gt 0 ] || rc=1; '
-        f'echo "{action}: $n of {len(targets)} VM(s) on this host'
+        f'echo "{_VM_SAY.get(action, action)}: $n of {len(targets)} VM(s) on this host'
         '$([ "$skipped" -gt 0 ] && echo \", $skipped already there\")'
         '$([ \"$rc\" -ne 0 ] && echo \", some failed\")."; '
         f'exit "$rc"'

@@ -4503,10 +4503,24 @@ def _fq_command(qtype, arg):
                 # space. cmd_list_installed_packages has asked pacman for a
                 # long time -- this is the other asker catching up.
                 f"elif command -v pacman >/dev/null 2>&1; then "
-                f"v=$(pacman -Q {arg} 2>/dev/null); v=${{v#* }}; fi; "
+                f"v=$(pacman -Q {arg} 2>/dev/null); v=${{v#* }}; "
+                # AND A HOST WITH NONE OF THE THREE SAYS SO. Printing an empty
+                # value here would be the same lie one step further out: the
+                # console reads empty as "not installed".
+                f"else echo 'no dpkg, rpm or pacman on this host, so whether "
+                f"{arg} is installed cannot be read' >&2; exit 0; fi; "
                 f"printf 'SYSQUERY %s\\n' \"$v\"")
     if qtype == "service":
-        return f"printf 'SYSQUERY %s\\n' \"$(systemctl is-active {arg} 2>/dev/null || echo inactive)\""
+        # `systemctl is-active X || echo inactive` answers "inactive" on a host
+        # with no systemd at all -- a claim about a service nothing looked for.
+        # Say nothing and explain on stderr instead; probe() turns a missing
+        # SYSQUERY line into value=None and the console renders that as an
+        # amber "error" carrying this text, which is the honest answer.
+        return (f"if command -v systemctl >/dev/null 2>&1; then "
+                f"printf 'SYSQUERY %s\\n' \"$(systemctl is-active {arg} 2>/dev/null "
+                f"|| echo inactive)\"; "
+                f"else echo 'no systemctl on this host, so whether {arg} is "
+                f"running cannot be read' >&2; fi")
     if qtype == "user":
         return (f"if id -u {arg} >/dev/null 2>&1; then printf 'SYSQUERY uid=%s\\n' "
                 f"\"$(id -u {arg})\"; else printf 'SYSQUERY \\n'; fi")
@@ -4517,14 +4531,31 @@ def _fq_command(qtype, arg):
     if qtype == "port":
         if not re.match(r"^[0-9]{1,5}$", arg) or not (1 <= int(arg) <= 65535):
             raise ValueError("invalid port")
-        return (f"if ss -Hltn 2>/dev/null | awk '{{print $4}}' | grep -qE ':{arg}$'; "
-                f"then printf 'SYSQUERY yes\\n'; else printf 'SYSQUERY \\n'; fi")
+        # ss missing meant an empty pipeline, no match, and a host reported as
+        # listening on nothing -- for every port, forever. net-tools is the
+        # other half of the fleet that has one of the two, so try it before
+        # giving up, and when there is neither, give up out loud.
+        listening = ("awk '{{print $4}}' | grep -qE ':{arg}$'; "
+                     "then printf 'SYSQUERY yes\\n'; else printf 'SYSQUERY \\n'; fi")
+        return (f"if command -v ss >/dev/null 2>&1; then "
+                f"if ss -Hltn 2>/dev/null | " + listening.format(arg=arg) + " "
+                f"elif command -v netstat >/dev/null 2>&1; then "
+                f"if netstat -ltn 2>/dev/null | " + listening.format(arg=arg) + " "
+                f"else echo 'neither ss nor netstat on this host, so listening "
+                f"ports cannot be read' >&2; fi")
     if qtype == "journal":
         # Pattern is single-quoted in the shell; reject a single quote so it
         # can't break out. grep -E metachars are fine inside the quotes.
         if not arg or "'" in arg or len(arg) > 200:
             raise ValueError("invalid pattern")
-        return f"printf 'SYSQUERY %s\\n' \"$(journalctl --no-pager -n 2000 2>/dev/null | grep -icE '{arg}')\""
+        # No journalctl made grep count an empty stream and the host answered
+        # "0" -- a number, about a journal nothing opened, and the number an
+        # operator sweeping a fleet for a fault is most relieved to see.
+        return (f"if command -v journalctl >/dev/null 2>&1; then "
+                f"printf 'SYSQUERY %s\\n' \"$(journalctl --no-pager -n 2000 "
+                f"2>/dev/null | grep -icE '{arg}')\"; "
+                f"else echo 'no journalctl on this host, so its journal cannot "
+                f"be read' >&2; fi")
     if qtype == "filehash":
         if not _FQ_PATH_RE.match(arg):
             raise ValueError("invalid path")

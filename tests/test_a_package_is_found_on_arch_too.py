@@ -117,9 +117,18 @@ def test_rpms_not_installed_sentence_is_still_swallowed(tmp_path):
     assert _answer(out) == "", out
 
 
-def test_a_host_with_no_package_manager_at_all_says_nothing(tmp_path):
-    out = _run(server._fq_command("package", "nginx"), str(tmp_path))
-    assert _answer(out) == "", out
+def test_a_host_with_no_package_manager_at_all_reports_that(tmp_path):
+    """This asserted an EMPTY VALUE when it was first written, which is the same
+    lie the Arch branch above fixes, one host further out: the console reads an
+    empty value as "not installed". A host with none of the three now prints no
+    SYSQUERY line and says why on stderr -- see
+    tests/test_a_query_says_so_when_it_cannot_tell.py, which does that for every
+    query type that needs a tool to answer."""
+    cmd = server._fq_command("package", "nginx")
+    r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True,
+                       env={"PATH": str(tmp_path)}, timeout=30)
+    assert "SYSQUERY" not in r.stdout, r.stdout
+    assert "pacman" in r.stderr, r.stderr
 
 
 # ------------------------------------------------------------ the two askers

@@ -4488,7 +4488,22 @@ def _fq_command(qtype, arg):
                 f"v=$(dpkg-query -W -f='${{Version}}' {arg} 2>/dev/null); "
                 f"elif command -v rpm >/dev/null 2>&1; then "
                 f"v=$(rpm -q --qf '%{{VERSION}}-%{{RELEASE}}' {arg} 2>/dev/null); "
-                f"case \"$v\" in *'is not installed'*) v='';; esac; fi; "
+                f"case \"$v\" in *'is not installed'*) v='';; esac; "
+                # ARCH. Without this a host with neither dpkg nor rpm answers
+                # with an empty value, which _fq_matched reads as "not present"
+                # -- so the console showed an em dash for nginx on both Arch
+                # hosts and summed "6 of 9" on a fleet where eight had it. The
+                # host answered correctly; the question was never asked.
+                #
+                # READ-ONLY, and that is the whole difference from the pacman
+                # call this codebase deliberately refuses. `-Sy <pkg>` is a
+                # partial upgrade and can leave a VM unbootable; `-Q` reads the
+                # local package database and syncs, downloads and writes
+                # nothing. Output is "<name> <version>", so strip to the first
+                # space. cmd_list_installed_packages has asked pacman for a
+                # long time -- this is the other asker catching up.
+                f"elif command -v pacman >/dev/null 2>&1; then "
+                f"v=$(pacman -Q {arg} 2>/dev/null); v=${{v#* }}; fi; "
                 f"printf 'SYSQUERY %s\\n' \"$v\"")
     if qtype == "service":
         return f"printf 'SYSQUERY %s\\n' \"$(systemctl is-active {arg} 2>/dev/null || echo inactive)\""

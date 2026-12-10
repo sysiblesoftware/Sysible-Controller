@@ -1958,6 +1958,23 @@ def _rp_capture(state, label=""):
     point_id = (r.json() or {}).get("point_id")
     by_path = {e["path"]: e for e in entries}
 
+    def _give_up(why):
+        """Say so, and leave the console a reason instead of "capturing…".
+
+        EVERY failure below used to be a string returned into this agent's own
+        log, with the restore point left OPEN. A point can only be open or
+        sealed, so a capture that died an hour ago looked exactly like one still
+        running -- for good. The console had no way to know, because the only
+        process that knew was this one, and it kept it to itself.
+        """
+        try:
+            _request("POST", f"/agents/{host}/restore-point/fail",
+                     headers={"X-Agent-Secret": state["agent_secret"]},
+                     json={"point_id": point_id, "reason": why}, timeout=60)
+        except Exception:
+            pass
+        return why
+
     missing = []
     for i in range(0, len(entries), RP_MANIFEST_CHUNK):
         chunk = entries[i:i + RP_MANIFEST_CHUNK]
@@ -1965,7 +1982,7 @@ def _rp_capture(state, label=""):
                       headers={"X-Agent-Secret": state["agent_secret"]},
                       json={"point_id": point_id, "entries": chunk}, timeout=120)
         if rr.status_code >= 400:
-            return f"manifest refused (HTTP {rr.status_code})"
+            return _give_up(f"manifest refused (HTTP {rr.status_code})")
         missing += (rr.json() or {}).get("missing") or []
 
     # Only the content this whole fleet has never seen. Batched by BYTES, not
@@ -1988,22 +2005,62 @@ def _rp_capture(state, label=""):
             return f"content refused (HTTP {rr.status_code})"
         sent += (rr.json() or {}).get("stored") or 0
         return None
+
+    # THE MACHINE DOES NOT HOLD STILL WHILE IT IS BEING CAPTURED.
+    #
+    # The walk above hashed every file; the reads below happen seconds to
+    # minutes later, and on a managed host something under /etc changes in
+    # between often enough to be the normal case. Two things went wrong then,
+    # and both ended the same way -- the point stayed open forever:
+    #
+    #   changed  the recorded digest is of bytes that no longer exist, the
+    #            store VERIFIES digests (rightly: it is content-addressed), so
+    #            the upload was refused 400 and the capture stopped dead;
+    #   vanished the read raised OSError and was skipped, so the manifest went
+    #            on naming content nothing could ever supply, and seal refused.
+    #
+    # Neither is a fault worth losing a capture over. A file that changed is
+    # captured as it is NOW, under its real digest, and its manifest entry is
+    # corrected; a file that has gone is dropped from the manifest, because a
+    # restore cannot put back something there are no bytes for. Both are sent
+    # before sealing, and the point seals.
+    amended, dropped = [], []
     for sha, path in want.items():
         try:
             with open(path, "rb") as fh:
                 body = fh.read()
         except OSError:
+            dropped.append(path)
             continue
+        real = hashlib.sha256(body).hexdigest()
+        if real != sha:
+            e = by_path.get(path)
+            if e is None:
+                dropped.append(path)
+                continue
+            e = dict(e, sha256=real, size=len(body))
+            by_path[path] = e
+            amended.append(e)
+            sha = real
         enc = base64.b64encode(body).decode()
-        if size + len(enc) > RP_BLOB_BATCH_BYTES:
+        if batch and size + len(enc) > RP_BLOB_BATCH_BYTES:
             err = _flush()
             if err:
-                return err
+                return _give_up(err)
         batch.append({"sha256": sha, "content_b64": enc})
         size += len(enc)
     err = _flush()
     if err:
-        return err
+        return _give_up(err)
+
+    for i in range(0, max(len(amended), len(dropped)), RP_MANIFEST_CHUNK):
+        rr = _request("POST", f"/agents/{host}/restore-point/manifest",
+                      headers={"X-Agent-Secret": state["agent_secret"]},
+                      json={"point_id": point_id,
+                            "entries": amended[i:i + RP_MANIFEST_CHUNK],
+                            "drop": dropped[i:i + RP_MANIFEST_CHUNK]}, timeout=120)
+        if rr.status_code >= 400:
+            return _give_up(f"manifest correction refused (HTTP {rr.status_code})")
 
     rr = _request("POST", f"/agents/{host}/restore-point/seal",
                   headers={"X-Agent-Secret": state["agent_secret"]},
@@ -2013,9 +2070,13 @@ def _rp_capture(state, label=""):
             why = (rr.json() or {}).get("detail") or rr.text[:200]
         except Exception:
             why = rr.text[:200]
-        return f"could not seal: {why}"
+        return _give_up(f"could not seal: {why}")
+    moved = ""
+    if amended or dropped:
+        moved = (f", {len(amended)} file(s) changed and {len(dropped)} vanished "
+                 f"during the capture")
     return (f"restore point #{point_id}: {len(entries)} entries, "
-            f"{sent} new file(s) uploaded")
+            f"{sent} new file(s) uploaded{moved}")
 
 
 def _rp_poll(state):

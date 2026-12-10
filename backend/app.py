@@ -2199,8 +2199,16 @@ def agent_rp_manifest(host_id: str, body: dict = Body(...),
             detail=f"{len(entries)} entries in one chunk; the limit is "
                    f"{flashback.MAX_MANIFEST_ENTRIES}. Send the manifest in "
                    "smaller pieces.")
+    drop = (body or {}).get("drop") or []
+    if not isinstance(drop, list):
+        raise HTTPException(status_code=400, detail="drop must be a list")
+    if len(drop) > flashback.MAX_MANIFEST_ENTRIES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{len(drop)} paths to drop in one chunk; the limit is "
+                   f"{flashback.MAX_MANIFEST_ENTRIES}.")
     return _flashback_or_503(flashback.rp_manifest,
-                             int((body or {}).get("point_id") or 0), entries)
+                             int((body or {}).get("point_id") or 0), entries, drop)
 
 
 @app.post("/agents/{host_id}/restore-point/blobs")
@@ -2229,6 +2237,18 @@ def agent_rp_seal(host_id: str, body: dict = Body(...),
     verify_agent(host_id, x_agent_secret or (body or {}).get("agent_secret") or "")
     return _flashback_or_503(flashback.rp_seal,
                              int((body or {}).get("point_id") or 0))
+
+
+@app.post("/agents/{host_id}/restore-point/fail")
+def agent_rp_fail(host_id: str, body: dict = Body(...),
+                  x_agent_secret: str = Header(default=None, alias="X-Agent-Secret")):
+    """An agent reporting that its capture stopped. Same authentication as every
+    other step of the capture: a host can only speak for itself."""
+    from backend import flashback
+    verify_agent(host_id, x_agent_secret or (body or {}).get("agent_secret") or "")
+    return _flashback_or_503(flashback.rp_fail,
+                             int((body or {}).get("point_id") or 0),
+                             str((body or {}).get("reason") or ""))
 
 
 @app.get("/agents/{host_id}/restore-point/pending")

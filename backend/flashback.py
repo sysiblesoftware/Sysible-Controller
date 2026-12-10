@@ -239,10 +239,14 @@ def rp_open(host_id: str, label: str, roots: str = "", note: str = "",
                                    status=502) from None
 
 
-def rp_manifest(point_id: int, entries: list) -> dict:
-    """One chunk of a manifest. Returns {"missing": [sha256, …]}."""
+def rp_manifest(point_id: int, entries: list, drop: list = None) -> dict:
+    """One chunk of a manifest. Returns {"missing": [sha256, …]}.
+
+    `drop` removes paths, which a capture needs when a file changed or vanished
+    between the walk that wrote the manifest and the read that uploads it."""
     r = _call("POST", "/api/agent/restore-point/manifest",
-              json={"point_id": int(point_id), "entries": entries or []})
+              json={"point_id": int(point_id), "entries": entries or [],
+                    "drop": drop or []})
     try:
         return r.json() or {}
     except Exception:
@@ -253,6 +257,16 @@ def rp_manifest(point_id: int, entries: list) -> dict:
 def rp_blobs(point_id: int, blobs: list) -> dict:
     r = _call("POST", "/api/agent/restore-point/blobs",
               json={"point_id": int(point_id), "blobs": blobs or []})
+    try:
+        return r.json() or {}
+    except Exception:
+        raise FlashbackUnavailable("Flashback returned a malformed reply.",
+                                   status=502) from None
+
+
+def rp_fail(point_id: int, reason: str) -> dict:
+    r = _call("POST", "/api/agent/restore-point/fail",
+              json={"point_id": int(point_id), "reason": str(reason or "")})
     try:
         return r.json() or {}
     except Exception:

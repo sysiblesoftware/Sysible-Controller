@@ -219,10 +219,19 @@ def cmd_list_usernames() -> str:
 
 
 def cmd_list_services() -> str:
+    # THE FALLBACK NEVER FIRED. `systemctl ... | awk | sed | sort || echo ...`
+    # tests the exit status of the PIPELINE, which is sort's, and sort succeeds
+    # on empty input -- so a host with no systemd printed nothing at all and the
+    # console rendered an empty service picker with no explanation, which reads
+    # as "this host runs nothing". Ask whether the tool is there instead, and
+    # keep systemctl's own words when it is there and fails (no dbus in a
+    # container, for one) rather than blaming its absence.
     return (
-        "systemctl list-unit-files --type=service --no-legend 2>/dev/null "
-        "| awk '{print $1}' | sed 's/\\.service$//' | sort "
-        "|| echo 'systemctl not available on this host'"
+        "if ! command -v systemctl >/dev/null 2>&1; then "
+        "echo 'systemctl not available on this host'; "
+        "elif out=$(systemctl list-unit-files --type=service --no-legend 2>&1); then "
+        "printf '%s\\n' \"$out\" | awk '{print $1}' | sed 's/\\.service$//' | sort; "
+        "else echo \"systemctl could not list units on this host: $out\"; fi"
     )
 
 
@@ -230,9 +239,15 @@ def cmd_list_running_services() -> str:
     """Only the services actually running right now (active/running), with
     their description - the live picture, versus cmd_list_services() which
     lists every installed unit whether it's running or not."""
+    # Same guard as cmd_list_services. This one's `||` did fire (no pipeline in
+    # front of it), but it fired for ANY failure and blamed a missing systemctl
+    # for all of them.
     return (
-        "systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null "
-        "|| echo 'systemctl not available on this host'"
+        "if ! command -v systemctl >/dev/null 2>&1; then "
+        "echo 'systemctl not available on this host'; "
+        "elif out=$(systemctl list-units --type=service --state=running --no-pager "
+        "--no-legend 2>&1); then printf '%s\\n' \"$out\"; "
+        "else echo \"systemctl could not list units on this host: $out\"; fi"
     )
 
 

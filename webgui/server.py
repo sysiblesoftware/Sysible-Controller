@@ -3974,6 +3974,35 @@ def users_sync(body: UserSyncRequest, user: str = Depends(require_operator)):
 # ----------------------------------------------------------------------
 # Service Management — live installed/running services on one host
 # ----------------------------------------------------------------------
+# What the host says when it could not look. Kept beside the parser rather than
+# in it, because client/_api_process_service.py is the other end of the same
+# contract and the two have to be read together.
+_SVC_CANNOT_ASK = ("systemctl not available", "systemctl could not list units")
+
+
+def _service_names(stdout):
+    """(names, problem) from a service listing.
+
+    `problem` is the host's own sentence about why it could not look, and it is
+    never both. A caller that cannot tell the two apart shows an empty picker
+    for a host it never managed to ask.
+    """
+    names, seen, problem = [], set(), None
+    for ln in (stdout or "").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if any(low.startswith(p) for p in _SVC_CANNOT_ASK):
+            problem = problem or ln
+            continue
+        name = ln.split()[0]
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names, problem
+
+
 class ServicesListRequest(BaseModel):
     host_id: str
     running: bool = False
@@ -3994,14 +4023,13 @@ def services_list(body: ServicesListRequest, request: Request, user: str = Depen
     r = _dispatch_one(entry, cmd, "command", None, _session_token(request), needs_sudo=False)
     if r.get("error") and not r.get("stdout"):
         raise HTTPException(status_code=502, detail=r["error"])
-    names, seen = [], set()
-    for ln in (r.get("stdout") or "").splitlines():
-        ln = ln.strip()
-        if not ln or ln.lower().startswith("systemctl not"):
-            continue
-        name = ln.split()[0]
-        if name and name not in seen:
-            seen.add(name); names.append(name)
+    names, problem = _service_names(r.get("stdout"))
+    if problem:
+        # NOT AN EMPTY LIST. This used to drop the explanation line and return
+        # [], so a host that could not be asked looked exactly like a host that
+        # runs nothing -- and both callers render `d.services || []` straight
+        # into the picker. They both show a thrown message, so throw it.
+        raise HTTPException(status_code=502, detail=f"{entry['label']}: {problem}")
     return {"host": entry["label"], "services": names}
 
 

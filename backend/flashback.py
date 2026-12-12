@@ -239,14 +239,15 @@ def rp_open(host_id: str, label: str, roots: str = "", note: str = "",
                                    status=502) from None
 
 
-def rp_manifest(point_id: int, entries: list, drop: list = None) -> dict:
+def rp_manifest(point_id: int, entries: list, drop: list = None,
+                host_id: str = "") -> dict:
     """One chunk of a manifest. Returns {"missing": [sha256, …]}.
 
     `drop` removes paths, which a capture needs when a file changed or vanished
     between the walk that wrote the manifest and the read that uploads it."""
     r = _call("POST", "/api/agent/restore-point/manifest",
               json={"point_id": int(point_id), "entries": entries or [],
-                    "drop": drop or []})
+                    "drop": drop or [], "host_id": str(host_id or "")})
     try:
         return r.json() or {}
     except Exception:
@@ -254,9 +255,10 @@ def rp_manifest(point_id: int, entries: list, drop: list = None) -> dict:
                                    status=502) from None
 
 
-def rp_blobs(point_id: int, blobs: list) -> dict:
+def rp_blobs(point_id: int, blobs: list, host_id: str = "") -> dict:
     r = _call("POST", "/api/agent/restore-point/blobs",
-              json={"point_id": int(point_id), "blobs": blobs or []})
+              json={"point_id": int(point_id), "blobs": blobs or [],
+                    "host_id": str(host_id or "")})
     try:
         return r.json() or {}
     except Exception:
@@ -264,9 +266,10 @@ def rp_blobs(point_id: int, blobs: list) -> dict:
                                    status=502) from None
 
 
-def rp_fail(point_id: int, reason: str) -> dict:
+def rp_fail(point_id: int, reason: str, host_id: str = "") -> dict:
     r = _call("POST", "/api/agent/restore-point/fail",
-              json={"point_id": int(point_id), "reason": str(reason or "")})
+              json={"point_id": int(point_id), "reason": str(reason or ""),
+                    "host_id": str(host_id or "")})
     try:
         return r.json() or {}
     except Exception:
@@ -274,9 +277,9 @@ def rp_fail(point_id: int, reason: str) -> dict:
                                    status=502) from None
 
 
-def rp_seal(point_id: int) -> dict:
+def rp_seal(point_id: int, host_id: str = "") -> dict:
     r = _call("POST", "/api/agent/restore-point/seal",
-              json={"point_id": int(point_id)})
+              json={"point_id": int(point_id), "host_id": str(host_id or "")})
     try:
         return r.json() or {}
     except Exception:

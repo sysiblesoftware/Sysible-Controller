@@ -48,7 +48,7 @@ def _reject_critical_mount(path: str, allow_critical: bool, label: str = "Mount"
 
 
 
-_SAFE_USERGROUP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_SAFE_USERGROUP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\Z")
 
 
 
@@ -86,12 +86,12 @@ def cmd_unmount_filesystem(target: str, force: bool = False,
     return f"umount {flag}{shlex.quote(target)} 2>&1"
 
 
-_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+\Z")
 # Exclude CR/LF as well as NUL and '/': a share name flows into a persisted /etc/fstab
 # line, where an embedded newline would append an attacker-controlled second entry.
-_SHARE_RE = re.compile(r"^[^\x00/\r\n]+$")
+_SHARE_RE = re.compile(r"^[^\x00/\r\n]+\Z")
 # A filesystem type is a single bare token (ext4, xfs, nfs4, cifs, vfat, …).
-_FSTYPE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FSTYPE_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
 
 
 def _validate_mount_options(options: str) -> str:

@@ -30,7 +30,7 @@ import re as _re
 # depth so an option-looking value (`-oProxyCommand=…`) can never be persisted.
 # Lenient: any real IPv4/IPv6/hostname passes; only a leading '-' or shell/space/
 # control character is rejected. Empty/None is allowed (older agents omit it).
-_AGENT_ADDR_RE = _re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._:-]*)?$")
+_AGENT_ADDR_RE = _re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._:-]*)?\Z")
 
 
 def _validate_agent_addr(cls, v):

@@ -8,9 +8,9 @@ from pydantic import BaseModel, field_validator
 # shell/option metacharacters) would be parsed by ssh as an option — e.g.
 # `-oProxyCommand=...` runs code on THIS controller as root. Validate at ingest so
 # such a record can never be stored. `name` is a host key used in URLs/paths.
-_SSH_LOGIN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")      # no leading '-'
-_HOST_ADDR_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._:-]*)?$")   # IPv4/IPv6/hostname chars, no leading '-'
-_HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SSH_LOGIN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*\Z")      # no leading '-'
+_HOST_ADDR_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._:-]*)?\Z")   # IPv4/IPv6/hostname chars, no leading '-'
+_HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 # Public aliases. backend/hosts_file.py reads a hosts file and OFFERS names and
 # addresses for enrollment, and every one it offers is posted straight back to

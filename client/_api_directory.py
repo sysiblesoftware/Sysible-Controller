@@ -9,10 +9,10 @@ for missing tooling, and real exit codes for the result banner.
 import re
 import shlex
 
-_DOMAIN_RE = re.compile(r"^[A-Za-z0-9.\-]+$")
-_PRINCIPAL_RE = re.compile(r"^[A-Za-z0-9 ._@\-]+$")
-_KRB_PRINCIPAL_RE = re.compile(r"^[A-Za-z0-9._/\-]+(@[A-Za-z0-9.\-]+)?$")
-_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+$")
+_DOMAIN_RE = re.compile(r"^[A-Za-z0-9.\-]+\Z")
+_PRINCIPAL_RE = re.compile(r"^[A-Za-z0-9 ._@\-]+\Z")
+_KRB_PRINCIPAL_RE = re.compile(r"^[A-Za-z0-9._/\-]+(@[A-Za-z0-9.\-]+)?\Z")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+\Z")
 
 
 _INSTALL_REALM = (

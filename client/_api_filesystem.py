@@ -77,12 +77,12 @@ def _reject_critical_path(path: str, allow_critical: bool, label: str = "Path") 
         )
 
 
-_SAFE_USERGROUP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_SAFE_USERGROUP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\Z")
 
 
 
-_OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
-_SYMBOLIC_MODE_RE = re.compile(r"^[ugoa]*[+\-=][rwxXst]+(,[ugoa]*[+\-=][rwxXst]+)*$")
+_OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}\Z")
+_SYMBOLIC_MODE_RE = re.compile(r"^[ugoa]*[+\-=][rwxXst]+(,[ugoa]*[+\-=][rwxXst]+)*\Z")
 
 
 def _validate_chmod_mode(mode: str, label: str = "Mode") -> str:

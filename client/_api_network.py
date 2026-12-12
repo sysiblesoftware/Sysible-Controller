@@ -72,7 +72,7 @@ def _net_read_fragment(nmcli_inner: str, ip_inner: str) -> str:
     )
 
 
-_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+_SAFE_IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}\Z")
 
 
 def _validate_iface(name: str, label: str = "Interface name") -> str:
@@ -107,8 +107,8 @@ def _validate_connection_name(name: str) -> str:
 # nmcli args, so restricting to [0-9A-Fa-f:.] (plus /prefix for CIDR) both
 # catches typos and prevents YAML/shell breakout - netplan generate then
 # validates the actual semantics.
-_CIDR_RE = re.compile(r"^[0-9A-Fa-f:.]+/\d{1,3}$")
-_IP_RE = re.compile(r"^[0-9A-Fa-f:.]+$")
+_CIDR_RE = re.compile(r"^[0-9A-Fa-f:.]+/\d{1,3}\Z")
+_IP_RE = re.compile(r"^[0-9A-Fa-f:.]+\Z")
 
 
 def _validate_cidr(value: str, label: str = "IP address") -> str:

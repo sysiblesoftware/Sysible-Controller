@@ -8,7 +8,7 @@ import re
 import shlex
 
 # NTP server addresses: hostnames/IPs separated by spaces.
-_SERVERS_RE = re.compile(r"^[\w.\-: ]+$")
+_SERVERS_RE = re.compile(r"^[\w.\-: ]+\Z")
 
 
 def cmd_timesync_status() -> str:

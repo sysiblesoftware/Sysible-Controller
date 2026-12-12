@@ -4477,8 +4477,8 @@ def run_tool(action_name: str, body: RunRequest, request: Request, user: str = D
 # is injection-safe. Read-only + tokenless (no operator sudo needed for these
 # reads); require_operator (dispatches, so auditor-blocked).
 # ----------------------------------------------------------------------
-_FQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@:-]{0,127}$")
-_FQ_PATH_RE = re.compile(r"^/[A-Za-z0-9 ._/@:+-]{0,255}$")
+_FQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@:-]{0,127}\Z")
+_FQ_PATH_RE = re.compile(r"^/[A-Za-z0-9 ._/@:+-]{0,255}\Z")
 
 FLEET_QUERY_TYPES = {
     "package": {"label": "Package installed", "arg": "Package name", "example": "nginx", "group": "env", "summary": "match"},

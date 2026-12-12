@@ -8,7 +8,7 @@ any _api_* module can import it without circular-import risk.
 """
 import re
 
-_SAFE_USERGROUP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_SAFE_USERGROUP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\Z")
 
 
 def validate_int_range(value, lo: int, hi: int, label: str) -> int:

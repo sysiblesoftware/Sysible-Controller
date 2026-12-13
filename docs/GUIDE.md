@@ -3,6 +3,8 @@
 *A point-and-click, fleet-wide operations console for Linux — agent or SSH, no DSL
 to learn.*
 
+> **Something not working?** See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
 This is a **walkthrough**: get a controller up, put your first host under
 management, do the day-to-day work, and switch deployment modes when you need to.
 For the full capability list see the [README](../README.md); for containers see

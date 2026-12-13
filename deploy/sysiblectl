@@ -262,6 +262,103 @@ _registry_ready() {
 }
 
 
+# A BUILD RESOLVES NAMES IN A CONTAINER, NOT ON THIS HOST, and the two can
+# disagree. The host asks systemd-resolved's stub on 127.0.0.53; the daemon
+# discards a loopback nameserver as useless inside a container and hands its own
+# default instead, which plenty of networks do not route. `git pull` then
+# succeeds, _registry_ready's curl succeeds -- both run HERE -- and every
+# `pip install` in the build dies on "Temporary failure in name resolution"
+# three minutes later.
+#
+# That is the fault this exists for, and _registry_ready cannot see it: it
+# probes Docker Hub from the host, and the build needs PyPI from a container.
+_BUILD_PROBE_HOST="${SYSIBLE_BUILD_PROBE_HOST:-pypi.org}"
+# The two files the diagnosis reads. Overridable because the suite fakes
+# binaries on PATH and cannot fake a path under /etc or /run.
+_RESOLV_CONF="${SYSIBLE_RESOLV_CONF:-/etc/resolv.conf}"
+_RESOLVED_CONF="${SYSIBLE_RESOLVED_CONF:-/run/systemd/resolve/resolv.conf}"
+
+# An image that is ALREADY here, because a probe that must pull cannot report on
+# a host that cannot pull. Prefer one we know carries getent; `<none>` tags and
+# a bare digest are no use for `docker run`.
+_probe_image() {
+  local all known
+  all="$(docker image ls --format '{{.Repository}}:{{.Tag}}' 2>/dev/null \
+         | grep -v '<none>' || true)"
+  [[ -n "$all" ]] || return 1
+  known="$(printf '%s\n' "$all" | grep -E '^(python|debian|ubuntu|alpine):' | head -1)"
+  [[ -n "$known" ]] && { printf '%s\n' "$known"; return 0; }
+  printf '%s\n' "$all" | head -1
+}
+
+# NAMESERVER LINES ONLY. The first version of this asked whether the file held
+# any line that was not a comment and not a 127.x nameserver, which every real
+# systemd-resolved file answers yes to -- it carries `search` and `options` too.
+# So the paragraph below was skipped on exactly the hosts it describes.
+_resolv_loopback_only() {
+  local ns
+  ns="$(grep -E '^[[:space:]]*nameserver[[:space:]]+' "${1:-$_RESOLV_CONF}" 2>/dev/null)"
+  [[ -n "$ns" ]] || return 1
+  ! printf '%s\n' "$ns" | grep -qvE '^[[:space:]]*nameserver[[:space:]]+(127\.|::1[[:space:]]*$)'
+}
+
+# systemd-resolved's REAL upstreams, as a JSON array body. The same file
+# host_resolver.py and docker-compose.yml already read, for the same reason:
+# /etc/resolv.conf is a pointer at the stub, and the upstreams live here.
+_resolved_upstreams_json() {
+  [[ -r "$_RESOLVED_CONF" ]] || return 1
+  awk '/^[[:space:]]*nameserver[[:space:]]/ {printf "%s\"%s\"", sep, $2; sep=", "}' \
+      "$_RESOLVED_CONF"
+}
+
+# Say WHICH fact is wrong, and where to set it -- not in /etc/resolv.conf, which
+# systemd-resolved rewrites, and not in the container.
+_explain_container_dns() {
+  local img="$1" up=""
+  _err "This host resolves names, but a CONTAINER on it does not — and a build"
+  _err "  runs in a container. Every 'pip install' in it fails on name resolution."
+  if _resolv_loopback_only; then
+    _warn "  /etc/resolv.conf names only a loopback resolver:"
+    _warn "      $(grep -E '^[[:space:]]*nameserver' "$_RESOLV_CONF" | tr '\n' ' ')"
+    _warn "  Inside a container that address IS the container, so Docker discards it"
+    _warn "  and falls back to a public resolver this network does not appear to route."
+  fi
+  up="$(_resolved_upstreams_json || true)"
+  _warn "  Give the daemon real resolvers — it cannot read systemd-resolved itself:"
+  if [[ -n "$up" ]]; then
+    _warn "      echo '{\"dns\": [$up]}' | sudo tee /etc/docker/daemon.json"
+  else
+    _warn "      echo '{\"dns\": [\"<this network's resolver>\"]}' | sudo tee /etc/docker/daemon.json"
+  fi
+  _warn "      sudo systemctl restart docker"
+  _warn "  (If /etc/docker/daemon.json already exists, add the \"dns\" key to it rather"
+  _warn "   than replacing the file.)"
+  _warn "  Verify with the same probe this used:"
+  _warn "      docker run --rm ${img:-alpine} getent hosts $_BUILD_PROBE_HOST"
+  _warn "  Already fixed, or a local mirror? Skip this check:"
+  _warn "      sudo SYSIBLE_SKIP_REGISTRY_CHECK=1 ${0##*/} ..."
+}
+
+# Refuse a build this host cannot finish, in two seconds instead of three
+# minutes, leaving the running system exactly as it was either way.
+_build_net_ready() {
+  case "${SYSIBLE_SKIP_REGISTRY_CHECK:-}" in 1|true|yes|on) return 0 ;; esac
+  local img
+  img="$(_probe_image)" || return 0     # nothing here to probe with; let the build speak
+  docker run --rm "$img" getent hosts "$_BUILD_PROBE_HOST" >/dev/null 2>&1 && return 0
+  # A container that cannot resolve is the finding ONLY if this host can. When
+  # neither can, the machine simply has no DNS and the existing probe says so
+  # in the vocabulary the operator already knows.
+  if ! getent hosts "$_BUILD_PROBE_HOST" >/dev/null 2>&1; then
+    _err "This host cannot resolve $_BUILD_PROBE_HOST, which every build needs."
+    _err "  That is a network or DNS fault, not a problem with the checkout."
+    _warn "  Check:  getent hosts $_BUILD_PROBE_HOST ; cat /etc/resolv.conf ; ping -c1 1.1.1.1"
+    return 1
+  fi
+  _explain_container_dns "$img"
+  return 1
+}
+
 # Resolve through symlinks to the REAL script in the checkout — `install` puts a
 # `sysible_ctl` symlink on PATH, and first-run `up` must find the Controller
 # repo (this script lives at <controller-checkout>/deploy/sysible_ctl).
@@ -1077,6 +1174,14 @@ p_update() {
   # Read by the compose file as a build arg, so every image carries the commit
   # it was built from and every console can show it.
   local rev; rev="$(_p_rev "${WD:-$(dirname "$CFG")}")"
+  # BEFORE buildkit, not after. The first bring-up has had this since a host
+  # with no DNS printed a solver trace instead of a diagnosis; `update` -- the
+  # path an existing installation actually takes, every time -- never did, so
+  # the same fault still cost three minutes and explained nothing.
+  if ! _build_net_ready; then
+    _err "$(_p_pretty "$p"): refusing to build — see above. Nothing was changed."
+    return 1
+  fi
   if ! SYSIBLE_SLOP_REV="$rev" _compose up -d --build "${up_extra[@]+"${up_extra[@]}"}"; then
     _err "$(_p_pretty "$p"): the build/recreate FAILED — see the output above."
     _warn "  Nothing was changed on the running system; it is still serving what it was."

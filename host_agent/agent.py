@@ -397,9 +397,12 @@ FB_EXCLUDE = _fb_env("EXCLUDE", ":".join([
 # are the two the same file, and on one old enough to predate
 # trust.crt, server.crt is the right fallback.
 #
-# backend/agent_bundle.py already gets this right: _trust_cert_path()
-# ships trust.crt and falls back to server.crt, so a bundle-installed
-# agent is correct and only a hand-copied one was at risk.
+# backend/agent_bundle.py ships trust.crt and falls back to server.crt, so a
+# bundle-installed agent gets this right -- but only since its TRUST_FILE began
+# deriving from SYSIBLE_CERT_DIR. Before that it resolved to
+# PROJECT_ROOT/certs/trust.crt, which in a container is inside the image while
+# tls_manager writes to the /data volume, so every bundle a containerised
+# controller built silently shipped the LEAF.
 #
 # Copy it once (e.g. via scp, the same one-time step as distributing
 # the enrollment token) and either leave it at the default path below
@@ -1832,7 +1835,12 @@ def _fb_collect():
             truncated = True
             return
         total += len(b64)
-        files.append({"path": fp, "content_b64": b64})
+        files.append({"path": fp, "content_b64": b64,
+                      # The permission bits, so a restore that has to RECREATE
+                      # this file has something to set them from. Without it the
+                      # restoring agent's umask decided, and a recreated
+                      # /etc/shadow came back readable by every local user.
+                      "mode": st.st_mode & 0o7777})
 
     for root in roots:
         if os.path.isfile(root):
@@ -2304,6 +2312,15 @@ def _fb_apply_restore(state, item):
     # (when it sent both). An agent that reads this name talks to any build.
     path = r.headers.get("X-Flashback-Path") or item.get("path") or ""
     want = (r.headers.get("X-Flashback-Sha256") or "").lower()
+    # Four octal digits ("0644") when the snapshot recorded this file's mode. The
+    # header is ABSENT when it did not -- an older Flashback, or a capture from
+    # before the mode was kept -- and absent must not look like 0644 or like 0.
+    # Parsed base 8 to match how it is sent. 0 means "nothing recorded", which is
+    # what decides the fallback in _fb_apply_restore below.
+    try:
+        want_mode = int(r.headers.get("X-Flashback-Mode") or "0", 8) & 0o7777
+    except ValueError:
+        want_mode = 0
     content = r.content
     allowed, why = _fb_restorable(path)
     if not allowed:
@@ -2339,13 +2356,34 @@ def _fb_apply_restore(state, item):
         try:
             mode = os.stat(path).st_mode & 0o7777
         except OSError:
-            pass
-        with open(tmp, "wb") as fh:
+            # RECREATING A FILE THAT IS NOT THERE -- which is the headline use of
+            # a config time machine, so it is not a corner. There is no mode on
+            # disk to keep, so it must come from the snapshot; until the snapshot
+            # carried one the umask decided, and root's default umask makes 0644.
+            # A recreated /etc/shadow, sudoers, ssh host key or wireguard conf
+            # came back readable by every local user. Flashback's own schema says
+            # why: "mode, uid and gid are not decoration".
+            #
+            # With nothing recorded (a snapshot from before this), 0600 is the
+            # only safe guess. A file that should have been readable is one chmod
+            # away and the line below says so out loud; a secret handed to every
+            # user on the host cannot be taken back.
+            mode = want_mode or 0o600
+            if not want_mode:
+                print(f"[agent] restore {rid}: recreating {path}, and this snapshot "
+                      f"recorded no mode - writing it 0600 (root only). chmod it "
+                      f"if it needs to be readable more widely.")
+        # 0600 AT CREATION, not after the write: open() creates with the umask, so
+        # the bytes would sit world-readable for as long as the write takes, which
+        # for a secret is long enough. O_NOFOLLOW so a symlink planted at the temp
+        # path cannot redirect the write somewhere else.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
         print(f"[agent] restore {rid}: wrote {path} ({len(content)} bytes)")
     except OSError as e:
@@ -2847,6 +2885,55 @@ def main():
             # out of main() printed a twenty-line traceback on top of it,
             # every five seconds, which is how the one line that mattered
             # became the hardest thing in the journal to find.
+            sys.exit(1)
+        except OSError as e:
+            # ONE CLAUSE FOR BOTH, because requests.exceptions.RequestException
+            # IS an OSError and Python takes the first matching except. Written
+            # as two clauses with the OSError one first, `raise` in it propagated
+            # straight out of main() instead of falling through to the next --
+            # which is not how except clauses work, and turned every unreachable
+            # controller back into the traceback loop this exists to end. This
+            # file's own tests caught it.
+            #
+            # HTTPError is handled above, before either case: it has a verdict
+            # and an exit code of its own.
+            if isinstance(e, requests.exceptions.RequestException):
+                # NOT REACHING THE CONTROLLER AT ALL -- the common one. Refused,
+                # unroutable, unresolvable, timed out, or a certificate this
+                # agent would not accept. None of these are an HTTP answer, so
+                # they used to leave main() as a traceback; with Restart=always
+                # that is a traceback every few seconds, for ever, and the
+                # journal becomes unreadable exactly when it is all there is.
+                print(f"[agent] could not reach the controller at {CONTROLLER}: "
+                      f"{_why_unreachable(e)}. Trying again shortly.",
+                      file=sys.stderr)
+            elif "certificate bundle" in str(e) or _CA_CERT_FILE in str(e):
+                # A MISSING PIN, which is not even a RequestException. The agent
+                # fails closed: with no cert at _CA_CERT_FILE it points
+                # SESSION.verify at that path anyway, and requests'
+                # HTTPAdapter.cert_verify raises a BARE OSError from outside the
+                # try that would have turned it into a ConnectionError. Nothing
+                # caught it at all.
+                #
+                # Reported as four VMs crash-looping on four distributions:
+                #   Active: activating (auto-restart) (Result: exit-code)
+                #   Process: ... agent.py (code=exited, status=1/FAILURE)
+                print(f"[agent] the pinned controller certificate is missing at "
+                      f"{_CA_CERT_FILE}, so this agent cannot verify the controller "
+                      f"and will not connect without it. The enrollment bundle is "
+                      f"supposed to install it: re-download the bundle from the "
+                      f"Controller and run ./run_agent.sh again, or copy the "
+                      f"controller's certs/trust.crt there yourself (certs/"
+                      f"server.crt on a controller old enough not to have "
+                      f"trust.crt). trust.crt is the ANCHOR: on a controller "
+                      f"using a local CA it IS the CA, and pinning the leaf "
+                      f"instead breaks again at the next reissue.",
+                      file=sys.stderr)
+            else:
+                print(f"[agent] could not start enrollment: {e}", file=sys.stderr)
+            # Exit 1, never 78: every one of these can fix itself -- a controller
+            # still starting, a route that comes up, a certificate delivered --
+            # and under Restart=always the restart IS the retry.
             sys.exit(1)
 
     loop(state)

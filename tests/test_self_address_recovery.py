@@ -206,14 +206,25 @@ def test_old_sightings_are_forgotten():
 
 # ------------------------------------------------------- against the real thing
 class _TLS:
-    """Stands in for backend.tls_manager."""
+    """Stands in for backend.tls_manager.
+
+    The method names track the real module's. They used to be
+    current_is_self_signed / regenerate_self_signed, and both changed with the
+    local CA: a certificate the controller issues is no longer self-signed (the
+    CA signs it), so the question every caller was really asking -- "is this ours
+    to replace, or the operator's?" -- got its own name.
+
+    A stand-in whose surface drifts from the real module is worse than none: it
+    goes on passing while production raises AttributeError.
+    """
     def __init__(self, self_signed=True, fail=False):
-        self._ss, self._fail, self.calls = self_signed, fail, []
+        # `self_signed=False` means "an operator installed a PKI certificate".
+        self._ours, self._fail, self.calls = self_signed, fail, []
 
-    def current_is_self_signed(self):
-        return self._ss
+    def current_is_ours_to_reissue(self):
+        return self._ours
 
-    def regenerate_self_signed(self, hostnames=None, ips=None, days=3650):
+    def reissue_server_cert(self, hostnames=None, ips=None, days=None):
         if self._fail:
             raise RuntimeError("no key material")
         self.calls.append({"hostnames": hostnames, "ips": ips})
@@ -285,3 +296,31 @@ def test_the_console_is_told_what_the_fleet_is_reaching_us_at(controller, superu
     seen = {o["address"] for o in body["observed_addresses"]}
     assert "192.168.1.40" in seen, body["observed_addresses"]
     assert body["address_repair"] is None
+
+
+def test_the_stand_in_matches_the_real_tls_module():
+    """A stand-in that drifts from the real module is worse than no stand-in.
+
+    heal() calls two things on whatever `tls` it is handed. When those were
+    renamed for the local CA (current_is_self_signed -> current_is_ours_to_reissue,
+    regenerate_self_signed -> reissue_server_cert) this class still answered the
+    OLD names, so every test here went on passing while production raised
+    AttributeError on the real module. Found by the full suite, not by these.
+    """
+    from backend import tls_manager
+    for name in ("current_is_ours_to_reissue", "reissue_server_cert"):
+        assert hasattr(_TLS, name), "the stand-in is missing %s" % name
+        assert hasattr(tls_manager, name), \
+            "%s is gone from tls_manager; heal() will raise on the real module" % name
+
+
+def test_the_note_does_not_call_the_new_certificate_self_signed():
+    """It is signed by the local CA, and the fleet's pins survive it. Calling it
+    self-signed would send the operator off to re-pin four hosts for nothing."""
+    from backend import db
+    db.init_db()
+    db.set_controller_config("", "192.168.1.22", "ip", 9000)
+    out = sa.heal(db, _TLS(), db.get_controller_config(), "192.168.1.40")
+    assert out["healed"] is True
+    assert "reissued for 192.168.1.40" in out["note"], out["note"]
+    assert "self-signed" not in out["note"].lower(), out["note"]

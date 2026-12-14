@@ -357,11 +357,22 @@ def _run_script(include_cert: bool) -> str:
         f"cp -f ./server.crt {_CERT_INSTALL_PATH}\n"
         f"chmod 644 {_CERT_INSTALL_PATH}\n\n"
         if include_cert
-        else "# NOTE: no TLS cert was bundled (controller has none yet at build\n"
-             "# time) - the agent will warn and fall back to default cert\n"
-             "# verification, which will likely fail against a self-signed\n"
-             "# controller. Re-download once the controller has a cert, or set\n"
-             "# SYSIBLE_CA_CERT yourself once you've copied one over.\n\n"
+        # NO CERT, NO INSTALL. This used to be a comment saying the agent "will
+        # warn and fall back to default cert verification" -- which stopped being
+        # true when pinning was made fail-closed: the agent now points verify at
+        # the missing path on purpose and refuses to connect at all. So the
+        # script installed a service that could never work, exited 0, and the
+        # caller reported a successful install. Four VMs, four dead agents, one
+        # tick each.
+        #
+        # Exit non-zero instead, with the reason. SLEP shows an install failure
+        # verbatim, so "installed" stops being printed over something that is not.
+        else 'echo "ERROR: this bundle carries no controller TLS certificate." >&2\n'
+             'echo "The controller had none when the bundle was built, and the agent" >&2\n'
+             'echo "refuses to connect without a pinned certificate - so installing it" >&2\n'
+             'echo "now would leave a service that can never register." >&2\n'
+             'echo "Give the controller a certificate, then download a fresh bundle." >&2\n'
+             "exit 1\n\n"
     )
 
     return f"""#!/bin/bash
@@ -749,8 +760,14 @@ echo "Migration applied. Watch it connect:  journalctl -u {_SERVICE_NAME} -f"
 
 def _readme(include_cert: bool) -> str:
     cert_line = (
-        "  - server.crt          Controller's TLS certificate (installed to\n"
-        f"                         {_CERT_INSTALL_PATH} by run_agent.sh)\n"
+        "  - server.crt          The Controller's TRUST ANCHOR — normally its\n"
+        "                         local CA, not the server certificate itself.\n"
+        f"                         Installed to {_CERT_INSTALL_PATH} by\n"
+        "                         run_agent.sh; the agent verifies every call\n"
+        "                         against it. Because it is the CA, the\n"
+        "                         Controller can reissue its server certificate\n"
+        "                         without this file, or this agent, changing.\n"
+        "                         (The filename is historical.)\n"
         if include_cert
         else ""
     )
@@ -870,6 +887,115 @@ def _trust_cert_path():
     if CERT_FILE.exists():
         return CERT_FILE
     return None
+
+
+def cert_uncovered_addresses(cert_path, addresses) -> list:
+    """Which of `addresses` the certificate at `cert_path` does NOT authenticate.
+
+    THE CERT AND THE ADDRESS ARE DECIDED IN TWO DIFFERENT PLACES AND WERE NEVER
+    COMPARED. docker/entrypoint.sh mints the self-signed cert from what the
+    CONTAINER can see -- localhost, 127.0.0.1, its own hostname, its own
+    docker-bridge IPs -- while the address agents are told to call is whatever the
+    admin later saved in Controller Configuration, which is the HOST's address and
+    is never any of those.
+
+    So a bundle could bake in an address its own pinned certificate cannot
+    authenticate. Every agent then installed cleanly, failed the TLS name check,
+    and crash-looped. Reported as 0/4 enrolled with "agent installed, but the
+    Controller still does not list it", four times, on four distributions:
+
+        agents will call: ['172.16.100.135'] on port 9000
+        cert bundled    : /data/certs/server.crt     # SAN: localhost, 127.0.0.1,
+                                                    # the container's own IPs
+
+    self_address.heal() already knows this is the worst state to be in -- "a
+    config that advertises an address the cert does not cover is worse than the
+    stale address we started with, because every agent then fails the TLS name
+    check instead of merely dialling a dead host" -- but it only runs when an
+    address CHANGE is detected. A controller configured once, at install, never
+    passed through it.
+
+    Returns [] when everything is covered, and also when the certificate cannot be
+    read or parsed: a check that cannot run must not become a refusal.
+    """
+    try:
+        import ipaddress
+        from cryptography import x509 as _x509
+        raw = Path(cert_path).read_bytes()
+        cert = _x509.load_pem_x509_certificate(raw)
+        san = cert.extensions.get_extension_for_class(
+            _x509.SubjectAlternativeName).value
+        dns = {d.lower() for d in san.get_values_for_type(_x509.DNSName)}
+        ips = {str(i) for i in san.get_values_for_type(_x509.IPAddress)}
+    except Exception:  # noqa: BLE001 - unreadable, unparseable, or no SAN at all
+        return []
+    missing = []
+    for addr in addresses or []:
+        a = str(addr or "").strip()
+        if not a:
+            continue
+        try:
+            ipaddress.ip_address(a)
+            covered = a in ips
+        except ValueError:
+            covered = a.lower() in dns or any(
+                d.startswith("*.") and a.lower().endswith(d[1:]) for d in dns)
+        if not covered:
+            missing.append(a)
+    return missing
+
+
+# The names a co-located app reaches this controller by on the compose network:
+# the service alias and the container name. Both must be in the TLS SAN or every
+# in-stack HTTPS call fails verification, whatever the credentials are.
+IN_STACK_NAMES = ("controller", "sysible-controller")
+
+
+def required_cert_addresses(config: dict = None) -> list:
+    """Every name/IP the controller's TLS certificate MUST cover, in one place.
+
+    This union was written inline in the "Regenerate certificate" route, which
+    made it invisible to every other caller -- including any check that wants to
+    ask "is the cert right?" without rotating it. A checker that computed the set
+    a second time would be free to drift from the thing that actually issues the
+    cert, and then confidently clear a cert the next regenerate would change.
+    So the issuer and the checker now read the SAME function.
+
+    Three sources, saved value first:
+      * the admin's SAVED address, verbatim (resolve_controller_addresses) -- a
+        hostname or public/NAT IP must survive, so it leads,
+      * every live NIC IP -- the saved value goes stale on a new DHCP lease, and a
+        cert whose SAN omits the address the box actually answers on is exactly
+        why agents hit a name mismatch,
+      * SYSIBLE_TLS_HOSTS -- the INTERNAL service names (in a container the
+        console reaches the controller as https://controller:9000); dropping
+        those breaks every in-cluster call after a regen.
+    """
+    if config is None:
+        from backend.db import get_controller_config
+        config = get_controller_config()
+    addresses = list(resolve_controller_addresses(config))
+    for ip in detect_local_ips():
+        if ip not in addresses:
+            addresses.append(ip)
+    for h in (os.getenv("SYSIBLE_TLS_HOSTS") or "").split(","):
+        h = h.strip()
+        if h and h not in addresses:
+            addresses.append(h)
+    # The names this controller answers to from INSIDE the SLOP stack, always.
+    # SYSIBLE_TLS_HOSTS was meant to carry them -- its own docstring above says
+    # so -- but docker-compose.yml never passed that variable into the container,
+    # so os.getenv returned nothing and a regenerated cert covered the saved
+    # address and the NIC IPs and nothing else. Meanwhile every co-located app
+    # dials the compose service alias, https://controller:9000, and got
+    # "Hostname mismatch, certificate is not valid for 'controller'".
+    #
+    # Relying on an env var for a fact about the compose topology is what let it
+    # go missing, so these are not configuration any more.
+    for h in IN_STACK_NAMES:
+        if h not in addresses:
+            addresses.append(h)
+    return addresses
 
 
 def build_agent_bundle(controller_addresses, controller_port: int, token: str):

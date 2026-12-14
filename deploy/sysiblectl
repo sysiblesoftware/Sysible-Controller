@@ -28,7 +28,16 @@ set -euo pipefail
 
 # --- product registry ------------------------------------------------------
 # Every known product id. Add one here + a case in each _p_* accessor to extend.
-PRODUCTS="controller slep connect slop"
+# THE GATEWAY FIRST. p_all decides present-or-absent for each product in this
+# order, so with slop last the three apps were judged before SLOP's own update
+# had created anything -- and `update all` on a fresh host printed
+#
+#     Nothing to update for: controller slep connect
+#       Sysible Controller: no containers and no checkout on this host.
+#
+# about containers that were running by the time the message appeared. Order is
+# used in exactly one place (p_all), so this costs nothing else.
+PRODUCTS="slop controller slep connect"
 
 # For discovery we need ONE container of the product's compose stack.
 _p_container() { case "$1" in
@@ -261,7 +270,6 @@ _registry_ready() {
   return 1
 }
 
-
 # A BUILD RESOLVES NAMES IN A CONTAINER, NOT ON THIS HOST, and the two can
 # disagree. The host asks systemd-resolved's stub on 127.0.0.53; the daemon
 # discards a loopback nameserver as useless inside a container and hands its own
@@ -414,9 +422,9 @@ _detect_compose() {
 # Discover the compose file + working dir for product $1. Prefers the running
 # container's compose labels; falls back to SYSIBLE_<P>_DIR/docker-compose.yml.
 # Sets globals CONTAINER, CFG, WD. Returns 1 if the product can't be driven.
-CONTAINER=''; CFG=''; WD=''
+CONTAINER=''; CFG=''; WD=''; CFG_FILES=()
 _discover() {
-  local p="$1"; CONTAINER="$(_p_container "$p")"; CFG=''; WD=''
+  local p="$1"; CONTAINER="$(_p_container "$p")"; CFG=''; WD=''; CFG_FILES=()
   if docker inspect "$CONTAINER" >/dev/null 2>&1; then
     CFG="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.config_files"}}' "$CONTAINER" 2>/dev/null || true)"
     WD="$(docker inspect  -f '{{ index .Config.Labels "com.docker.compose.project.working_dir"}}'  "$CONTAINER" 2>/dev/null || true)"
@@ -426,6 +434,37 @@ _discover() {
     for c in "$d/docker-compose.yml" "$d/deploy/docker-compose.yml"; do
       [[ -n "$d" && -f "$c" ]] && { WD="$(dirname "$c")"; CFG="$c"; break; }
     done
+  fi
+  # com.docker.compose.project.config_files is COMMA-SEPARATED once a project has
+  # more than one compose file, and compose wants one -f per file. Handing the
+  # whole label to a single -f asks it to open a path with a comma in the middle:
+  #
+  #   compose file "/opt/…/docker-compose.yml,/opt/…/docker-compose.integrated.yml"
+  #   is invalid: open /opt/…/docker-compose.yml,/opt/…/docker-compose.integrated.yml:
+  #   no such file or directory
+  #
+  # and EVERY compose command in the project fails that way -- update, restart,
+  # and `ps`, which is why `status all` showed no containers at all. This code has
+  # always read the label; it had simply never met a two-file project until the
+  # integrated overlay became one, so the overlay got the blame for a defect that
+  # was waiting here. Splitting the label is the fix; the overlay is fine.
+  #
+  # Only the LABEL is split. A path found on disk above is a single file, and a
+  # comma is legal in a filename, so splitting that would invent a second file.
+  CFG_FILES=()
+  if [[ "$CFG" == *,* ]]; then
+    # ASSIGNED, not just declared. `local _f` leaves it unset, and the set -u
+    # landmine check reads a bare declaration as a variable that is referenced
+    # without ever being assigned -- which is what a reader sees too. `read`
+    # does assign it before the body runs, so this is belt and braces, and it
+    # makes the check pass honestly rather than by exemption.
+    local _f=""
+    while IFS= read -r -d ',' _f; do [[ -n "$_f" ]] && CFG_FILES+=("$_f"); done <<< "$CFG,"
+    # CFG keeps naming ONE file for everything that wants a directory or a
+    # revision from it; the array is what compose is actually given.
+    CFG="${CFG_FILES[0]}"
+  elif [[ -n "$CFG" ]]; then
+    CFG_FILES=("$CFG")
   fi
   [[ -n "$CFG" ]]
 }
@@ -452,21 +491,137 @@ _integrated_args() {  # _integrated_args <compose-file>
   overlay="$dir/docker-compose.integrated.yml"
   [[ -f "$overlay" ]] || return 0
   val="${SYSIBLE_INTEGRATED:-}"
+  env_file="$dir/.env"
   if [[ -z "$val" ]]; then
-    env_file="$dir/.env"
     [[ -f "$env_file" ]] && val="$(sed -n 's/^SYSIBLE_INTEGRATED=//p' "$env_file" | tail -1)"
   fi
+  # NOTHING SAID EITHER WAY? ASK THE HOST, not the source tree.
+  #
+  # A .env with no SYSIBLE_INTEGRATED on a host that is plainly integrated is not
+  # a host that has not migrated -- it is a .env that has lost the line, and the
+  # cost of reading it as "not integrated" is total silence: every service behind
+  # the profile (controller, slep, connect) is a service compose is not
+  # considering, so `update` neither builds nor recreates it, `ps` does not list
+  # it, and the container goes on running whatever it was built from. Forever,
+  # and with every command reporting success.
+  #
+  # Found on a real host after three rounds of "I rebuilt and the feature still
+  # isn't there": SLEP was running, the source had the change, the image had been
+  # built, and `sysiblectl update slop` had never touched the service once.
+  #
+  # The EVIDENCE is a container of a profiled service. The comment above rejects
+  # keying on apps/ being present, and rightly: that directory arrives with a git
+  # pull, and a pull must not change what comes up. A container cannot arrive with
+  # a pull. It is a fact about what this host is RUNNING, which is exactly the
+  # question being asked, so inferring from it respects that rule rather than
+  # bending it.
+  #
+  # Said out loud and written back, because a mode guessed afresh on every
+  # invocation is its own trap: the next run takes the explicit path.
+  if [[ -z "$val" ]] && command -v docker >/dev/null 2>&1; then
+    # WHOSE container, though. `container_name` is a fixed string, and the
+    # STANDALONE SLEP stack uses the same one -- so a host running SLEP from
+    # /opt/sysible-src/sysible-linux-engineering-platform has a `sysible-slep`
+    # that has nothing to do with this project. Reading that as "integrated"
+    # would be worse than reading nothing: compose would try to start a SECOND
+    # slep, collide on the name every time, and attach a fresh empty data volume
+    # if the name were ever freed. Seen on a real host, which is what caught this.
+    #
+    # So the container must belong to THIS compose project. Anything else is
+    # evidence of a conflict, not of a mode, and is reported rather than acted on.
+    local _svc _found="" _proj _owner
+    _proj="${COMPOSE_PROJECT_NAME:-$(basename "$dir")}"
+    for _svc in sysible-controller sysible-slep sysible-connect; do
+      docker inspect "$_svc" >/dev/null 2>&1 || continue
+      _owner="$(docker inspect "$_svc" \
+                  --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>/dev/null)"
+      if [[ "$_owner" == "$_proj" ]]; then _found="$_svc"; break; fi
+      printf '%s\n' \
+        "sysible: $_svc is running, but under compose project '${_owner:-<none>}', not" \
+        "sysible: '$_proj'. That is another stack (the standalone app has the same" \
+        "sysible: container_name), so it is NOT treated as evidence of an integrated" \
+        "sysible: deployment. Set SYSIBLE_INTEGRATED in $env_file to say which you want." >&2
+    done
+    if [[ -n "$_found" ]]; then
+      val=1
+      # STDERR, not stdout: this function's stdout IS the compose argument list
+      # (see _compose's mapfile). A note printed to stdout would be passed to
+      # docker compose as arguments.
+      printf '%s\n' \
+        "sysible: $env_file has no SYSIBLE_INTEGRATED, but $_found is on this host." \
+        "sysible: Treating this as an integrated deployment and recording it, or every" \
+        "sysible: service behind that profile stays invisible to this command." >&2
+      if [[ -f "$env_file" && -w "$env_file" ]] \
+         && ! grep -q '^SYSIBLE_INTEGRATED=' "$env_file" 2>/dev/null; then
+        printf 'SYSIBLE_INTEGRATED=1\n' >> "$env_file" \
+          && printf '%s\n' "sysible: wrote SYSIBLE_INTEGRATED=1 to $env_file" >&2
+      fi
+    fi
+  fi
   case "${val,,}" in
-    1|true|yes|on) printf '%s\n' -f "$overlay" --profile integrated ;;
+    1|true|yes|on) _persist_overlay "$env_file" "$dir"
+                   printf '%s\n' -f "$overlay" --profile integrated ;;
     *) return 0 ;;
   esac
+}
+
+# LEAVE THE OVERLAY BEHIND FOR WHOEVER RUNS COMPOSE NEXT.
+#
+# This script passes -f for the overlay on every invocation, so SLOP is always
+# correct when it is this script doing the work. Nothing else passes it. The
+# updater runs `docker compose up -d --build` from a literal argv it deliberately
+# does not let callers extend, so an automatic update recreated the gateway with
+# the BASE file's defaults -- host.docker.internal:<port> -- while the three apps
+# came up as services on the project network, and the portal showed Controller,
+# SLEP and Connect down on a platform that was running perfectly well.
+#
+# Compose reads COMPOSE_FILE from the project .env, exactly as it reads
+# COMPOSE_PROFILES, which is already put there for the other half of this same
+# switch. Writing it here means the FIRST sysiblectl command on an affected host
+# repairs it -- without this the updater has to run twice, because the update
+# that pulls the fix is still executing the updater image that predates it.
+#
+# An explicit -f on the command line wins over COMPOSE_FILE, so this changes
+# nothing about this script's own invocations.
+_persist_overlay() {
+  local env_file="$1" dir="$2"
+  [[ -f "$env_file" && -w "$env_file" ]] || return 0
+  # ONLY ON THE FILE'S OWN SAY-SO. _integrated_args honours SYSIBLE_INTEGRATED
+  # from the environment first, so `SYSIBLE_INTEGRATED=1 sysiblectl ...` is a
+  # deliberate one-off override of whatever this host is. Persisting from that
+  # would turn one command into a permanent setting -- and on a host that really
+  # is split it would point the gateway at service names that do not exist,
+  # causing exactly the outage this function exists to prevent. The inference
+  # branch above writes SYSIBLE_INTEGRATED to the .env when it is sure, so a host
+  # it rescued gets the overlay on the NEXT command rather than never.
+  # Same four spellings _integrated_args accepts, lowercased the same way, so
+  # there is ONE notion of "integrated" here rather than a second one to drift.
+  local _flag
+  _flag="$(sed -n 's/^SYSIBLE_INTEGRATED=//p' "$env_file" 2>/dev/null | tail -1)"
+  case "${_flag,,}" in 1|true|yes|on) ;; *) return 0 ;; esac
+  # A COMPOSE_FILE naming a file that is not there makes EVERY compose command in
+  # this directory fail, including the ones used to recover. Never write it blind.
+  [[ -f "$dir/docker-compose.integrated.yml" ]] || return 0
+  grep -q '^COMPOSE_FILE=' "$env_file" 2>/dev/null && return 0
+  printf 'COMPOSE_FILE=docker-compose.yml:docker-compose.integrated.yml\n' >> "$env_file" || return 0
+  # STDERR: this function is called from _integrated_args, whose STDOUT is the
+  # compose argument list. A note on stdout would be passed to docker as an
+  # argument.
+  printf '%s\n' \
+    "sysible: wrote COMPOSE_FILE=docker-compose.yml:docker-compose.integrated.yml to $env_file" \
+    "sysible: so a compose command that is not this script's also points the gateway at" \
+    "sysible: the apps, instead of leaving all three reported down after an update." >&2
 }
 
 # Run a compose subcommand against the discovered file, from its working dir.
 _compose() {
   _detect_compose
   local extra=(); mapfile -t extra < <(_integrated_args "$CFG")
-  ( cd "${WD:-.}" 2>/dev/null || true; "${DC[@]}" -f "$CFG" "${extra[@]}" "$@" )
+  # One -f per compose file. CFG_FILES is whatever _discover resolved -- a single
+  # file, or every file the project's config_files label named.
+  local fargs=() _cf
+  for _cf in "${CFG_FILES[@]:-$CFG}"; do fargs+=(-f "$_cf"); done
+  ( cd "${WD:-.}" 2>/dev/null || true; "${DC[@]}" "${fargs[@]}" "${extra[@]}" "$@" )
 }
 
 # Echo the compose file under a checkout dir (root or deploy/), or fail. Used by
@@ -885,8 +1040,7 @@ _slop_seed_cross_app_env() {
       fi
       if [[ $fixed -eq 1 ]]; then
         _warn "  Until it is recreated it keeps showing its OWN login to operators already signed in to SLOP."
-        _recreate_product "$ap" \
-          || _warn "  seeded $aenv, but could not recreate $ap — run 'sysible_ctl $ap update'."
+        _queue_recreate "$ap"
       fi
     done
   else
@@ -969,9 +1123,10 @@ _slop_seed_cross_app_env() {
   # else in this feature's history — the setting existed and never reached the
   # process, and the operator was told it had been wired up.
   if [[ $changed -eq 1 ]]; then
-    _recreate_product controller \
-      || _warn "  seeded $cenv, but could not recreate the Controller — run 'sysiblectl controller update' so it picks the new values up."
+    _queue_recreate controller
   fi
+  # Every key is written by now, so one recreate per product picks them all up.
+  _flush_recreates
 }
 
 # One KEY's value out of an env FILE. `|| true` built in: under `set -euo
@@ -986,6 +1141,27 @@ _pick_env() {
 # Recreate a product from the images it already has, so it re-reads its .env.
 # No --build: this exists for an environment change, and a rebuild would cost
 # minutes for nothing.
+# Recreating costs a container restart, so do it once per product no matter how
+# many keys were seeded into its .env.
+#
+# The seeding writes keys in several passes -- the trust-the-gateway flag per
+# app, then the Controller's address for Baseline -- and each pass recreated
+# immediately. On one update that restarted the Controller twice, which is where
+# two of the "installs" in "why were there so many installs?" came from.
+_RECREATE_PENDING=''
+_queue_recreate() {
+  case " $_RECREATE_PENDING " in *" $1 "*) return 0 ;; esac
+  _RECREATE_PENDING="$_RECREATE_PENDING $1"
+}
+_flush_recreates() {
+  local p
+  for p in $_RECREATE_PENDING; do
+    _recreate_product "$p" \
+      || _warn "  seeded the settings, but could not recreate $(_p_pretty "$p") — run '$(basename "$0") update $p'."
+  done
+  _RECREATE_PENDING=''
+}
+
 _recreate_product() {
   local p="$1" dir cfg
   dir="$(_product_compose_dir "$p")" || return 1
@@ -1039,8 +1215,63 @@ _git_says_unreachable() {
   return 1
 }
 
+# HOW MUCH BUILD OUTPUT AN UPDATE SHOWS.
+#
+# `compose up --build` prints BuildKit's entire log -- about 150 lines for this
+# platform's nine services, nearly all of it the word CACHED. It buries the
+# progress block compose draws for the containers themselves, which is the part
+# that says what the command is actually DOING, and it buries the result under it
+# as well. Reported against a `restart`, which shows exactly that block:
+#
+#     [+] restart 0/9
+#      Container sysible-connect   Restarting   7.0s
+#      ...
+#
+#     "Why don't I get this style output when I restart, start, update etc.
+#      Instead of restarting it would say updating with a progress bar"
+#
+# --quiet-build drops BuildKit's log and keeps the progress block. The log is not
+# lost: a build that FAILS is repeated with it on, because a failure is the one
+# time those 150 lines are worth reading.
+#
+# PROBED, not assumed. An older compose handed a flag it does not know fails the
+# whole command, which would turn a cosmetic preference into an update that
+# cannot run. Asked once per process.
+#
+# Full output on demand:  SYSIBLE_BUILD_OUTPUT=full
+_QUIET_BUILD_SUPPORTED=""
+_quiet_build_args() {
+  case "${SYSIBLE_BUILD_OUTPUT:-}" in
+    full|verbose|all) return 0 ;;
+  esac
+  # No compose resolved yet, no probe to make, and a flag guessed at here would
+  # be a flag on a command line we have not seen.
+  (( ${#DC[@]} )) || return 0
+  if [[ -z "$_QUIET_BUILD_SUPPORTED" ]]; then
+    if "${DC[@]}" up --help 2>/dev/null | grep -q -- '--quiet-build'; then
+      _QUIET_BUILD_SUPPORTED=yes
+    else
+      _QUIET_BUILD_SUPPORTED=no
+    fi
+  fi
+  [[ "$_QUIET_BUILD_SUPPORTED" == "yes" ]] && printf '%s\n' "--quiet-build"
+  return 0
+}
+
+
 p_update() {
   local p="$1"
+  # --force-recreate, because the check at the end of this function tells the
+  # operator to run it and it has to exist. `up -d --build` reports success for
+  # two outcomes -- built and recreated, or built and left alone -- and when it
+  # takes the second one the only way forward is to recreate regardless of what
+  # compose thinks changed. Seen on a real host: all five built services came back
+  # from an update still on their previous images, with `docker ps` showing raw
+  # sha256 ids in its IMAGE column because the tags no longer pointed at them.
+  local force_recreate=0 _ua
+  for _ua in "${@:2}"; do
+    [[ "$_ua" == "--force-recreate" ]] && force_recreate=1
+  done
   # Fall back to the standard checkout location, exactly as `up` does. _discover
   # only knows a product by its CONTAINER or by SYSIBLE_<P>_DIR, so a product
   # whose container has been REMOVED (a failed build, a `compose down`) was
@@ -1153,6 +1384,7 @@ p_update() {
   # container whose service still exists in the file is never touched — so a
   # configured config manager survives this, and only the stranded one goes.
   local up_extra=()
+  (( force_recreate )) && up_extra+=(--force-recreate)
   if [[ "$p" == "slop" ]]; then
     up_extra+=(--remove-orphans)
     local _stale
@@ -1165,7 +1397,7 @@ p_update() {
       _warn "  not touched either way."
     fi
   fi
-  _hdr "Rebuilding + recreating via compose ($CFG)"
+  _hdr "Updating containers via compose ($CFG)"
   # CHECK IT. This exit status was discarded, and the cost was not theoretical: on
   # a host that had lost DNS, every `docker build` died at its FROM line, and the
   # command carried straight on to restart the gateway — so a failed update took
@@ -1174,6 +1406,7 @@ p_update() {
   # Read by the compose file as a build arg, so every image carries the commit
   # it was built from and every console can show it.
   local rev; rev="$(_p_rev "${WD:-$(dirname "$CFG")}")"
+  local _qb=(); mapfile -t _qb < <(_quiet_build_args)
   # BEFORE buildkit, not after. The first bring-up has had this since a host
   # with no DNS printed a solver trace instead of a diagnosis; `update` -- the
   # path an existing installation actually takes, every time -- never did, so
@@ -1182,10 +1415,41 @@ p_update() {
     _err "$(_p_pretty "$p"): refusing to build — see above. Nothing was changed."
     return 1
   fi
-  if ! SYSIBLE_SLOP_REV="$rev" _compose up -d --build "${up_extra[@]+"${up_extra[@]}"}"; then
+  if ! SYSIBLE_SLOP_REV="$rev" _compose up -d --build "${_qb[@]+"${_qb[@]}"}" "${up_extra[@]+"${up_extra[@]}"}"; then
+    # THE ONE TIME THE BUILD LOG IS WORTH 150 LINES. It was dropped on the way
+    # past, so it is produced now, deliberately, for the failure that needs it --
+    # "see the output above" is useless advice when there is no output above.
+    if (( ${#_qb[@]} )); then
+      _warn "  the build failed — repeating it with the full log:"
+      SYSIBLE_SLOP_REV="$rev" _compose build || true
+    fi
     _err "$(_p_pretty "$p"): the build/recreate FAILED — see the output above."
     _warn "  Nothing was changed on the running system; it is still serving what it was."
     return 1
+  fi
+  # COMPOSE DOES NOT ALWAYS MOVE THE CONTAINERS ONTO WHAT IT JUST BUILT. It
+  # reports `Container x  Running` and exits 0, and the update is then a build
+  # nothing is running. The check at the end of this function caught that and
+  # told the operator to run the whole update again with --force-recreate --
+  # making them do by hand the one thing the command can already see is needed,
+  # after a 30-second build, for every service.
+  #
+  # Deliberately NOT --build: the images were just built, and building again
+  # re-exports them under fresh digests for nothing. Stock images carry no stamp,
+  # so the gateway is not restarted by this.
+  if (( ! force_recreate )); then
+    local behind
+    behind="$(_containers_behind_rev "$rev" || true)"
+    if [[ -n "$behind" ]]; then
+      _warn "  compose built new images but left these containers on older code:"
+      _warn "    $behind"
+      _warn "  Recreating them onto the images just built."
+      if ! SYSIBLE_SLOP_REV="$rev" _compose up -d --force-recreate "${up_extra[@]+"${up_extra[@]}"}"; then
+        _err "$(_p_pretty "$p"): could not recreate onto the new images — see above."
+        _warn "  The running system is still serving what it was."
+        return 1
+      fi
+    fi
   fi
   # SLOP's gateway is the stock caddy image with a BIND-MOUNTED Caddyfile + portal,
   # so `up --build` recreates the built idp but leaves the gateway container as-is
@@ -1209,6 +1473,10 @@ p_update() {
   _compose ps 2>/dev/null || docker ps -a --filter "name=^/${CONTAINER}$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
   local health_rc=0
   _health_wait "$p" || health_rc=1
+  # Asked after the health wait, because a container that is still coming up has
+  # not necessarily been recreated yet.
+  local land_rc=0
+  _verify_build_landed "$p" "$rev" || land_rc=1
   if [[ $gw_rc -ne 0 ]]; then
     # The images were rebuilt, but the gateway is NOT running the config that was
     # just pulled. Saying "updated" here is the lie that hid this for a whole day.
@@ -1222,6 +1490,13 @@ p_update() {
     _err "$(_p_pretty "$p"): rebuilt from the code ALREADY on disk — the source never advanced, so this is not an update to newer code (see above)."
     return 1
   fi
+  if [[ $land_rc -ne 0 ]]; then
+    # Reported BEFORE health, because a container that is healthy and running last
+    # week's code is the failure this check exists for: everything else goes green
+    # and the fix that was just built never ships.
+    _err "$(_p_pretty "$p"): rebuilt, but the new images are not what is running (see above)."
+    return 1
+  fi
   if [[ $health_rc -ne 0 ]]; then
     # Everything above may have succeeded and the thing still not serve. Reporting
     # "updated" over a product that answers nothing is the same lie as reporting a
@@ -1230,6 +1505,154 @@ p_update() {
     return 1
   fi
   _ok "$(_p_pretty "$p") updated${after:+ to $after}. Volume '$(_p_volume "$p")' preserved."
+}
+
+# DID THE BUILD ACTUALLY BECOME WHAT IS RUNNING?
+#
+# `compose up -d --build` reports success for two different outcomes: it built a
+# new image AND recreated the container onto it, or it built a new image and left
+# the container where it was. Only the first is an update. Nothing here told them
+# apart, so a green `sysiblectl update slop` could leave every container running
+# the code it was already running.
+#
+# This is not hypothetical and it is not rare. Chasing it from the outside, the
+# checkout commit was right and the image timestamp was right -- both were
+# checked, repeatedly -- and the container was still older than both, because the
+# one thing never compared was the container against the image. That is the
+# comparison below.
+#
+# ONE question, and it is not the obvious one:
+#
+#   Is the commit baked into the running image the commit we just built from?
+#   SYSIBLE_REV is passed as a build arg by the compose file and kept as an ENV
+#   (see docker-compose.yml's header), so the running container can be asked
+#   which source it came from rather than inferred from file dates.
+#
+# It USED to ask a different question FIRST -- is the container's image the image
+# its tag points at now -- and fail on that alone. That comparison cannot answer
+# it, because BuildKit re-exports the image on every build and mints a new
+# manifest digest even when every layer was a cache hit. Measured on a live host:
+# two consecutive updates of an UNCHANGED checkout exported sysible-baseline as
+# 9a6c98bc... and then 2db421ca..., with the container untouched in between.
+#
+# So the id test fired on every no-op update -- reporting eight containers as
+# stale while all eight were serving the commit just built -- and because it was
+# the FIRST arm of an if/elif it also shadowed the commit test that would have
+# said so. A check that cries wolf on every run is worse than no check: it
+# teaches the operator to ignore the one run where it is right.
+#
+# The id difference is still worth SEEING when the commit is wrong, because it
+# separates "compose never moved the container" from "the image itself was built
+# from older source". It is printed as a detail of that failure, never as the
+# failure.
+#
+# Only images THIS platform builds carry the stamp. Stock images -- caddy,
+# postgres -- carry none and are not ours to judge, so an unstamped container is
+# skipped rather than failed.
+_container_rev() {
+  docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+    | sed -n 's/^SYSIBLE_REV=//p' | head -1
+}
+
+# WHICH of this project's containers are not serving $1? Names, space-separated.
+#
+# The same question _verify_build_landed asks, available BEFORE the verdict so
+# `update` can fix it rather than print an instruction and exit 1. Asked by
+# COMMIT and never by image id, for the reason written above.
+#
+# Empty (rc 1) when everything is on it, when there is no commit to compare, or
+# when the project has no containers -- so the caller does nothing in all three.
+_containers_behind_rev() {
+  local want="$1" ids id name got out=""
+  [[ -n "$want" ]] || return 1
+  ids="$(_compose ps -q 2>/dev/null || true)"
+  [[ -n "$ids" ]] || return 1
+  while read -r id; do
+    [[ -n "$id" ]] || continue
+    got="$(_container_rev "$id")"
+    # Unstamped: caddy and friends. Not ours to judge, and not ours to restart.
+    [[ -n "$got" ]] || continue
+    [[ "$got" == "$want" ]] && continue
+    name="$(docker inspect "$id" --format '{{.Name}}' 2>/dev/null | sed 's|^/||')"
+    out="$out ${name:-$id}"
+  done <<< "$ids"
+  [[ -n "$out" ]] || return 1
+  printf '%s\n' "${out# }"
+}
+
+_verify_build_landed() {
+  local p="$1" want="$2" ids id name got cimg ctag timg bad="" unconfirmed="" checked=0
+  if [[ -z "$want" ]]; then
+    # Not a git checkout, so there is no commit to compare against. Say so rather
+    # than passing silently: a check that cannot run is not a check that passed.
+    _warn "  Cannot confirm the running containers are the build just made:"
+    _warn "  this product is not a git checkout, so there is no commit to compare."
+    return 0
+  fi
+  ids="$(_compose ps -q 2>/dev/null || true)"
+  [[ -n "$ids" ]] || return 0
+  while read -r id; do
+    [[ -n "$id" ]] || continue
+    name="$(docker inspect "$id" --format '{{.Name}}' 2>/dev/null | sed 's|^/||')"
+    cimg="$(docker inspect "$id" --format '{{.Image}}' 2>/dev/null)"
+    ctag="$(docker inspect "$id" --format '{{.Config.Image}}' 2>/dev/null)"
+    timg="$(docker image inspect "$ctag" --format '{{.Id}}' 2>/dev/null || true)"
+    got="$(_container_rev "$id")"
+    if [[ -z "$got" ]]; then
+      # NO SYSIBLE_REV. This used to `continue` with the comment "stock image,
+      # not built here", which is true of caddy or postgres and NOT true of one
+      # of ours that lost its stamp -- and that second case is exactly what this
+      # function exists to catch. Skipping it meant an unstamped image of ours
+      # was reported as a clean run, which is the failure wearing a tick.
+      #
+      # Telling them apart without guessing at names: an image that was PULLED
+      # carries at least one RepoDigest, because that digest is what it was
+      # pulled by. An image built on this host has none. So no stamp AND no
+      # RepoDigest means a local build of ours that cannot be confirmed.
+      local digests
+      digests="$(docker image inspect "$ctag" --format '{{len .RepoDigests}}' 2>/dev/null || echo 1)"
+      if [[ "${digests:-1}" == "0" ]]; then
+        unconfirmed="$unconfirmed
+       ${name:-$id}: $ctag was built on this host but carries no SYSIBLE_REV"
+      fi
+      continue
+    fi
+    checked=$((checked + 1))
+    if [[ "$got" != "$want" ]]; then
+      bad="$bad
+       ${name:-$id}: serving code from $got, but this update built $want"
+      if [[ -n "$timg" && -n "$cimg" && "$timg" != "$cimg" ]]; then
+        bad="$bad
+         -- $ctag now points at ${timg#sha256:}; this container is still on ${cimg#sha256:}"
+      fi
+    fi
+  done <<< "$ids"
+  if [[ -n "$bad" ]]; then
+    _err "$(_p_pretty "$p"): the build did NOT become what is running:$bad"
+    _warn "  The command would otherwise have reported success over containers"
+    _warn "  serving the code they were already serving."
+    # NOT --force-recreate any more: `update` already recreates a container that
+    # is behind (see p_update), so reaching this message means recreating did not
+    # help and the IMAGE itself carries the older commit. Sending the operator
+    # round the same loop again is the advice that wastes the trip.
+    _warn "  These were recreated onto the images just built and still report older"
+    _warn "  code, so the stamp is not reaching the image. Rebuild from scratch:"
+    _warn "      $(basename "$0") rebuild $p"
+    return 1
+  fi
+  if [[ -n "$unconfirmed" ]]; then
+    # NOT a hard failure: a host carrying an image built before stamping existed
+    # is in this state through no fault of its own, and refusing to finish would
+    # strand it. But it is said out loud, because "nothing was checked" and
+    # "everything checked out" must never read the same.
+    _warn "$(_p_pretty "$p"): could not confirm what these are running:$unconfirmed"
+    _warn "  Rebuild them to stamp the image:  $(basename "$0") rebuild $p"
+  fi
+  (( checked > 0 )) && _ok "All $checked built container(s) are running this build ($want)."
+  if (( checked == 0 )) && [[ -z "$unconfirmed" ]]; then
+    _warn "$(_p_pretty "$p"): nothing to verify -- no container here was built from source."
+  fi
+  return 0
 }
 
 # Has the Caddyfile changed since the running gateway read it?
@@ -1365,6 +1788,63 @@ _slop_verify_gateway_denies() {
 # nothing anywhere naming the app that is down. The gateway already publishes the
 # answer at /healthz/<app> (public, up/down only) — this just asks it, from the
 # same side of the proxy the browser is on.
+# What the RUNNING gateway is actually dialling for an app, read out of its own
+# environment. NOT out of the compose files: those say what a correctly applied
+# bring-up WOULD have set, and the whole point of the check below is the case
+# where the bring-up was not applied correctly.
+_gateway_upstream() {
+  local app="$1" var
+  case "$app" in
+    controller) var=SLOP_CONTROLLER_UPSTREAM ;;
+    slep)       var=SLOP_SLEP_UPSTREAM ;;
+    connect)    var=SLOP_CONNECT_UPSTREAM ;;
+    *)          return 0 ;;
+  esac
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$(_p_container slop)" 2>/dev/null \
+    | sed -n "s/^${var}=//p" | tail -n1
+}
+
+# THE APP IS FINE AND THE GATEWAY IS LOOKING IN THE WRONG PLACE.
+#
+# docker-compose.yml defaults every app upstream to host.docker.internal:<port>,
+# and docker-compose.integrated.yml is the half of the switch that moves them to
+# the service names. Bring the project up without that -f and the gateway goes on
+# dialling the HOST while the apps sit on the project network -- so all three
+# report down on a platform that is running perfectly. The compose file says so
+# in its own header; this is that prediction, checked.
+#
+# It is worth a special case because the generic advice below is actively WRONG
+# here: it blames a container that is running and listening, and sends the
+# operator to `start` an app that is already started. And `restart` cannot fix it
+# -- a restart keeps the environment the container was CREATED with.
+#
+# Returns 0 only when it printed a specific cause, so the caller keeps its
+# general message for every other reason an app can be unreachable.
+_explain_unreachable_app() {
+  local app="$1" ups proj aproj
+  [[ "$(docker inspect -f '{{.State.Status}}' "$(_p_container "$app")" 2>/dev/null || true)" == running ]] \
+    || return 1                       # genuinely not running: the generic advice is the right one
+  ups="$(_gateway_upstream "$app")"
+  case "$ups" in host.docker.internal:*|localhost:*|127.0.0.1:*) ;; *) return 1 ;; esac
+  # Only if the app really is a service of the GATEWAY'S OWN project. A
+  # standalone app with the same container name is a different stack, and
+  # host.docker.internal is the correct address for it.
+  proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' \
+          "$(_p_container slop)" 2>/dev/null || true)"
+  aproj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' \
+           "$(_p_container "$app")" 2>/dev/null || true)"
+  [[ -n "$proj" && "$proj" == "$aproj" ]] || return 1
+  _err "  $(_p_pretty "$app"): RUNNING, but the gateway is dialling $ups — the HOST,"
+  _err "    not this network. Both are in compose project '$proj', so the gateway should"
+  _err "    be reaching it at $app:$(_p_port "$app"). Nothing is wrong with the app."
+  _warn "    The gateway was recreated WITHOUT docker-compose.integrated.yml, the half of"
+  _warn "    the switch that moves these upstreams."
+  _warn "    Fix — and note that a restart will NOT do it, because a restart keeps the"
+  _warn "    environment the container was created with:"
+  _warn "      $(basename "$0") update slop"
+  return 0
+}
+
 _slop_upstream_status() {
   local app port code
   command -v curl >/dev/null 2>&1 || return 0
@@ -1375,8 +1855,10 @@ _slop_upstream_status() {
             "https://127.0.0.1:${port}/healthz/${app}" 2>/dev/null || true)"
     case "$code" in
       2*)         _ok "  $(_p_pretty "$app"): reachable from the gateway ($code)" ;;
-      50[234])    _warn "  $(_p_pretty "$app"): the gateway cannot reach it ($code) — its container is"
-                  _warn "    not running or not listening on port $(_p_port "$app"). Try: $(basename "$0") $app start" ;;
+      50[234])    if ! _explain_unreachable_app "$app"; then
+                    _warn "  $(_p_pretty "$app"): the gateway cannot reach it ($code) — its container is"
+                    _warn "    not running or not listening on port $(_p_port "$app"). Try: $(basename "$0") start $app"
+                  fi ;;
       ""|000)     _warn "  $(_p_pretty "$app"): no answer from the gateway at all — the gateway is down."; return 0 ;;
       *)          _warn "  $(_p_pretty "$app"): the gateway answered $code for its health path" ;;
     esac
@@ -1575,12 +2057,42 @@ p_status() {
   local p="$1"
   _hdr "$(_p_pretty "$p")"
   # A multi-service stack: list every service via compose; otherwise the one container.
-  if _discover "$p"; then _compose ps 2>/dev/null || true
+  # SHOW THE CONTAINERS, OR SAY WHY NOT. This was `_compose ps 2>/dev/null || true`,
+  # which prints the table when compose can read its files and prints NOTHING
+  # whatsoever when it cannot -- so `status all` on a host whose COMPOSE_FILE does
+  # not resolve was a status board with no containers on it and no hint that
+  # anything had failed. The same host's `restart all` said exactly what was wrong,
+  # loudly, because that path does not redirect stderr. Reported as "status all
+  # should show all of the containers": it was trying to, and the one line that
+  # would have explained the gap was being thrown away.
+  if _discover "$p"; then
+    local _ps_out _ps_rc
+    _ps_out="$(_compose ps 2>&1)"; _ps_rc=$?
+    if [[ $_ps_rc -eq 0 ]]; then
+      printf '%s\n' "$_ps_out"
+    else
+      _warn "  could not list this project's containers (compose exited $_ps_rc):"
+      printf '%s\n' "$_ps_out" | sed 's/^/    /' >&2
+      _warn "  Falling back to the containers Docker knows by name:"
+      docker ps -a --filter "name=sysible" \
+        --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true
+    fi
   else docker ps -a --filter "name=^/$(_p_container "$p")$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null | tail -n +1; fi
   _warn_half_recreated "$p" || true
   _health "$p" || true
-  [[ "$p" == "slop" ]] && { _slop_upstream_status; _flashback_status; \
-                           _split_deployment_status; _addresses_status; }
+  if [[ "$p" == "slop" ]]; then
+    # `status all` collapses to this one pass on an integrated host (see p_all),
+    # so the per-app checks that used to ride along on their own p_status calls
+    # have to be asked for here. Reachability is covered app by app in
+    # _slop_upstream_status; this is the other one, and silence about a
+    # half-finished update is exactly the silence that costs an afternoon.
+    if _apps_are_in_slop; then
+      local _ap
+      for _ap in controller slep connect; do _warn_half_recreated "$_ap" || true; done
+    fi
+    _slop_upstream_status; _flashback_status
+    _split_deployment_status; _addresses_status
+  fi
   return 0
 }
 
@@ -1795,9 +2307,13 @@ p_start() {
     docker start "$(_p_container "$p")" >/dev/null && _ok "started"
     return
   fi
-  _hdr "$(_p_pretty "$p") is not built yet — building it from source"
-  _warn "  first run for this product: this builds images and takes a few minutes."
-  _warn "  (already built and just stopped? that path is instant; this one is not.)"
+  # NOT "building it from source" -- p_rebuild decides that, and on a host whose
+  # images are already in the local store it answers "starting without a rebuild".
+  # Claiming the build here and skipping it two lines later is how one real
+  # install read as five.
+  _hdr "$(_p_pretty "$p") is not running — bringing it up"
+  _warn "  if nothing is built for it yet this builds from source and takes minutes;"
+  _warn "  if the images are already here it starts in seconds. The next line says which."
   p_rebuild "$p" "${@:2}"
 }
 
@@ -1986,8 +2502,18 @@ p_rebuild() {
     _ok "  every image is already in the local store — starting without a rebuild."
     _warn "  (to rebuild from source anyway: ${0##*/} $p update)"
   fi
+  # Only when there is a build to quieten: the no-build path above starts from
+  # images already in the store and prints nothing to bury anything.
+  local _qb=()
+  (( ${#_bld[@]} )) && mapfile -t _qb < <(_quiet_build_args)
   if ! ( cd "$(dirname "$cfg")"; SYSIBLE_SLOP_REV="$rev" \
-         "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" up -d "${_bld[@]+"${_bld[@]}"}" ); then
+         "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" up -d \
+         "${_bld[@]+"${_bld[@]}"}" "${_qb[@]+"${_qb[@]}"}" ); then
+    if (( ${#_qb[@]} )); then
+      _warn "  the build failed — repeating it with the full log:"
+      ( cd "$(dirname "$cfg")"; SYSIBLE_SLOP_REV="$rev" \
+        "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" build ) || true
+    fi
     _err "$(_p_pretty "$p"): compose failed to build or start it (see the output above)."
     return 1
   fi
@@ -2083,11 +2609,71 @@ _slop_url() {
   printf 'https://%s/\n' "${ip:-<this-host-IP>}"
 }
 
+# True when the three apps are SERVICES inside SLOP's compose project rather than
+# products with checkouts of their own.
+#
+# install.sh --integrated writes SYSIBLE_INTEGRATED=1 to that .env and builds all
+# nine services as one project; _integrated_args keys on the same line. This asks
+# the same question for the one case that matters here -- whether acting on the
+# gateway has already acted on the apps.
+_apps_are_in_slop() {
+  local slop
+  slop="$(_find_checkout slop 2>/dev/null)" || return 1
+  [[ -f "$slop/.env" ]] || return 1
+  grep -qs '^SYSIBLE_INTEGRATED=1' "$slop/.env"
+}
+
+# Does naming ONE app really mean naming slop on this host?
+#
+# p_all has collapsed these verbs to slop for a while, so `update all` and
+# `restart all` do the right thing on an integrated host. A NAMED app did not go
+# through p_all and got no such redirect -- and on a host where the apps live
+# inside the SLOP project there is no per-app checkout to act on, so
+# `sysiblectl slep update` pulled nothing, built nothing and changed nothing.
+#
+# That is how an operator comes to say "I updated but these are still queued":
+# the update they ran was a no-op, reported as a product that is simply not
+# installed here, while the console went on running the code it already had. The
+# collapse belongs to the verb and the host, not to how the target was spelled.
+_slop_covers() {   # _slop_covers <cmd> <product> -> 0 when slop should be used instead
+  local cmd="$1" p="$2"
+  case "$p" in controller|slep|connect) ;; *) return 1 ;; esac
+  case "$cmd" in start|stop|restart|update|rebuild|status) ;; *) return 1 ;; esac
+  _apps_are_in_slop
+}
+
+
 # Run a command across every present product.
 p_all() {
   local cmd="$1"; shift || true
-  local any=0 p failed="" absent=""
-  for p in $PRODUCTS; do
+  local any=0 p failed="" absent="" targets="$PRODUCTS"
+
+  # ONE PROJECT, ONE PASS. On an integrated host `slop` IS the apps: the same
+  # compose project, brought up by the same command. Running the whole list
+  # anyway meant `start all` did the gateway, then repeated a no-op `compose up`
+  # once per app -- each announcing "is not built yet -- building it from source"
+  # and then reporting "every image is already in the local store". Reported as
+  # "why were there so many installs?", and the answer was that there was one.
+  #
+  # Only the verbs that act on the WHOLE project collapse. logs, backup and
+  # destroy still mean something per app and are left alone.
+  #
+  # `status` collapses for the same reason the others do, and it was the worst of
+  # them: every product resolves to SLOP's compose file on an integrated host, so
+  # `status all` printed the SAME nine-container table four times over, and the
+  # sections that actually diagnose the platform scrolled off the top. The
+  # per-app signals are not lost -- the slop pass names each app (see
+  # _slop_upstream_status and the half-recreated check in p_status).
+  case "$cmd" in
+    start|stop|restart|update|rebuild|status)
+      if _apps_are_in_slop; then
+        targets=slop
+        _warn "This host runs the apps inside the SLOP project, so $cmd slop covers"
+        _warn "  the Controller, SLEP and Connect as well — doing it once."
+      fi ;;
+  esac
+
+  for p in $targets; do
     # For a bring-up, attempt every product whose checkout we can find — not just
     # the ones already built, or `up all` could never install anything new.
     #
@@ -2144,7 +2730,7 @@ p_all() {
           exec sh "$slop/install.sh"
         fi
         _warn "Nothing is built yet, and no SLOP checkout was found to bootstrap from."
-        _warn "Run the whole-stack installer from the SLOP repo:  sudo ./install.sh"
+        _warn "Install the whole platform:  sudo $(basename "$0") first-run"
         _warn "(or set SYSIBLE_SLOP_DIR=/path/to/sysible-linux-operations-platform and retry)."
         return 0
         ;;
@@ -2189,6 +2775,63 @@ cmd_install() {
     *) _warn "$bindir is not on your PATH. Add it:  echo 'export PATH=\"$bindir:\$PATH\"' >> ~/.bashrc && source ~/.bashrc" ;;
   esac
 }
+# A FRESH HOST, one command. This is what a new box runs, and the only verb here
+# that installs PRODUCTS rather than managing them.
+#
+# `install` puts this CLI on your PATH and nothing else. That is a fine thing to
+# want and a terrible first command: an operator who has just booted a Sysible
+# host and typed the obvious word got a symlink and no platform. `first-run`
+# installs everything, in the one-checkout layout a fresh host should have
+# (SLOP's docs/INTEGRATED.md, "A fresh host").
+#
+# It does not reimplement any of that. It finds the thing that already knows how
+# and hands over to it, so there is exactly one installer to keep correct.
+cmd_first_run() {
+  local slop
+  # _find_slop_dir is the established lookup (SYSIBLE_SLOP_DIR, $PWD, /opt/..., ~).
+  if ! slop="$(_find_slop_dir)"; then
+    # No checkout yet: install-sysible fetches SLOP and installs it. This is the
+    # path a Sysible Server/Workstation host takes, where this CLI is
+    # preinstalled and nothing has been cloned.
+    if command -v install-sysible >/dev/null 2>&1; then
+      _ok "Fetching and installing the whole platform"
+      exec install-sysible -y slop "$@"
+    fi
+    _err "No SLOP checkout found, and install-sysible is not here either."
+    _err "  Get the platform:  git clone https://github.com/sysiblesoftware/sysible-linux-operations-platform"
+    _err "  Then, inside it:   sudo ./deploy/sysiblectl first-run"
+    _err "  Or name a checkout: SYSIBLE_SLOP_DIR=/path $CLI_NAME first-run"
+    exit 1
+  fi
+
+  # THE REFUSAL. A host already running the three apps the old way has their
+  # container names and ports taken. install.sh's own comment: switching it by
+  # surprise "is how a fleet's Controller database goes missing". The migration
+  # moves the data first, so send them there rather than guessing.
+  if ! grep -qs '^SYSIBLE_INTEGRATED=1' "$slop/.env"; then
+    local found
+    found="$(docker ps -a --format '{{.Names}}' 2>/dev/null \
+             | grep -xE 'sysible-controller|sysible-slep|sysible-connect' | head -3 || true)"
+    if [[ -n "$found" ]]; then
+      _err "This host already runs the apps the old way:"
+      printf '    %s\n' $found >&2
+      _err "Those names and ports are taken, so the one-checkout stack would collide."
+      _err "Migrating moves the DATA first — do that instead:"
+      _err "    sudo $slop/tools/migrate-to-integrated --dry-run   # says what it would do"
+      _err "    sudo $slop/tools/migrate-to-integrated"
+      _err "See $slop/docs/INTEGRATED.md. If this box really should start clean,"
+      _err "remove those containers first, then run first-run again."
+      exit 1
+    fi
+  fi
+
+  _ok "Installing the whole platform from $slop"
+  if [[ $EUID -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+    exec sudo -- sh "$slop/install.sh" all --integrated "$@"
+  fi
+  exec sh "$slop/install.sh" all --integrated "$@"
+}
+
 # NAME WARNING. This removes the CLI SYMLINKS and nothing else — every
 # container, data volume and checkout stays exactly where it is. An operator who
 # types "uninstall" means the opposite of that, and is then left without the
@@ -2300,6 +2943,428 @@ KNOWN_CMDS="start stop restart status logs update rebuild backup destroy"
 # was cut down. They map onto the verb that replaced them and say so once.
 DEPRECATED_CMDS="up build"
 
+# ------------------------------------------------------------------ certs
+# `certs` — does the controller's TLS certificate actually authenticate the
+# addresses the platform tells things to call, and do the two pinned copies of
+# it still match what the controller serves?
+#
+# WHY THIS EXISTS. The cert and the address are decided in two different places
+# and nothing reconciled them: docker/entrypoint.sh mints the self-signed cert
+# from what the CONTAINER can see (localhost, 127.0.0.1, its own hostname, its
+# own docker-bridge IPs), while the address agents are told to call comes from
+# Controller Configuration, which is the HOST's address and is never any of
+# those. Everything looks healthy -- the cert is valid, the console works
+# (it connects as `controller`, which IS covered), the agent bundle downloads --
+# and then every remote agent installs cleanly, fails the TLS name check against
+# the certificate it was told to pin, and crash-loops for ever. Observed as
+# "0/4 enrolled", four times, on four distributions, with nothing anywhere in
+# the product saying the word "certificate".
+#
+# Three pinned copies exist and all three can go stale independently:
+#   * the controller's own trust.crt, handed to every new agent bundle,
+#   * SLEP's per-connection copy, captured trust-on-first-use,
+#   * this host's own agent at /etc/sysible/controller.crt.
+# A self-signed rotation invalidates all of them BY DESIGN, so "regenerate" on
+# its own trades one broken state for another. --fix does the whole set.
+_AGENT_PIN="${SYSIBLE_AGENT_PIN:-/etc/sysible/controller.crt}"
+
+# SHA-256 fingerprint of a PEM on THIS host, in openssl's upper-case
+# colon-separated form -- the same spelling tls_manager._sha256_fingerprint
+# prints, so the two are directly comparable. Empty if it cannot be computed
+# (no openssl, unreadable file): a check that cannot run must not become a
+# finding, which is the same rule cert_uncovered_addresses follows.
+_cert_fp_file() {
+  local f="${1:-}"
+  [[ -r "$f" ]] || return 1
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl x509 -in "$f" -noout -fingerprint -sha256 2>/dev/null \
+    | sed 's/^.*=//' | tr -d ' :' | tr 'a-f' 'A-F' \
+    | sed 's/../&:/g; s/:$//'
+}
+
+# The controller's side of the audit, rendered by backend/cert_health.py so the
+# wording and the logic live in Python where a test can read them.
+_CERTS_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import cert_health
+print(cert_health.render())
+'
+
+_CERTS_FIX_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import cert_health
+r = cert_health.repair()
+print("fixed" if r.get("fixed") else "refused")
+print(r.get("detail", ""))
+print(" ".join(r.get("addresses", [])))
+print("1" if r.get("local_agent_retrusted") else "0")
+'
+
+# Re-pin SLEP: overwrite each stored copy of THIS controller's cert with the one
+# it now serves. Reads the PEM on stdin. Only rows whose pin no longer matches
+# are touched, so a SLEP pointed at some other controller is left alone.
+_SLEP_REPIN_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import db
+pem = sys.stdin.read()
+n = 0
+for c in db.list_controllers():
+    if (c.get("tls_cert") or "") and (c.get("tls_cert") or "") != pem:
+        db.set_controller_tls_cert(c["id"], pem)
+        n += 1
+        print("repinned %s (%s)" % (c.get("name"), c.get("base_url")))
+print("count %d" % n)
+'
+
+# What SLEP has pinned, as the PEM itself rather than a fingerprint. It used to
+# return a fingerprint for the shell to compare against the served leaf, and
+# that comparison is wrong under a CA: see cert_health.pin_verdict(), which is
+# what now judges these bytes.
+_SLEP_PINS_PY='
+import base64
+import sys
+sys.path.insert(0, "/app")
+from backend import db
+for c in db.list_controllers():
+    pem = c.get("tls_cert") or ""
+    enc = base64.b64encode(pem.encode()).decode() if pem.strip() else ""
+    print("%s\t%s\t%s" % (c.get("name") or "?", c.get("base_url") or "?", enc))
+'
+
+# Judge one pinned PEM (on stdin) against what this Controller serves. Runs in
+# the CONTROLLER container because that is where cert_health lives, so the
+# anchor-vouches-for-leaf rule has exactly one implementation.
+_PIN_VERDICT_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import cert_health
+v = cert_health.pin_verdict(sys.stdin.read())
+sys.stdout.write("%s\t%s\n" % (v.get("state", ""), v.get("detail", "")))
+'
+
+# Mirrors tls_manager._local_agent_installed(). A readable pin file is NOT
+# evidence that an agent is here: installing the trust anchor by hand leaves one
+# behind on a host that never ran an agent, and the audit then reported a
+# crash-looping agent that does not exist.
+_local_agent_here() {
+  [[ -e /opt/sysible-agent/agent.py ]] && return 0
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl is-enabled "${SYSIBLE_AGENT_SERVICE:-sysible-agent}.service" >/dev/null 2>&1
+}
+
+# state<TAB>detail for a pin, or "" if the check could not run -- which must not
+# become a finding, the rule _cert_fp_file follows.
+_pin_verdict() {
+  local out=""
+  out="$(docker exec -i "$1" python -c "$_PIN_VERDICT_PY" 2>/dev/null)" || out=""
+  printf '%s' "$out" | head -n 1
+}
+
+cmd_certs() {
+  local fix=0 a=""
+  for a in "$@"; do
+    case "$a" in
+      --fix) fix=1 ;;
+      -h|--help)
+        cat <<EOF
+$(basename "$0") certs [--fix]
+
+Check that the Controller's TLS certificate authenticates every address the
+platform publishes, and that the pinned copies of it -- the trust anchor new
+agent bundles carry, SLEP's connection, and this host's own agent -- still
+match the certificate the Controller serves.
+
+  --fix   Reissue the certificate so it covers every required address, then
+          re-pin all three copies and restart the Controller. Self-signed
+          certificates only; a CA-issued one is reported, never replaced.
+          REMOTE agents must be re-enrolled (or given the new trust bundle)
+          afterwards: a self-signed rotation invalidates every pin by design.
+EOF
+        return 0 ;;
+      *) _die "certs: unknown option '$a' (the only option is --fix)" ;;
+    esac
+  done
+
+  _need_docker
+  local ctlc; ctlc="$(_p_container controller)"
+  if ! docker inspect "$ctlc" >/dev/null 2>&1; then
+    _die "certs: no Controller container named '$ctlc' on this host, so there is no
+  certificate to check. Start it first: $(basename "$0") controller start"
+  fi
+  local state; state="$(docker inspect -f '{{.State.Status}}' "$ctlc" 2>/dev/null || echo unknown)"
+  if [[ "$state" != "running" ]]; then
+    _die "certs: the Controller container is '$state', not running. Its certificate
+  lives inside it, so it has to be up to be read: $(basename "$0") controller start"
+  fi
+
+  _hdr "Controller certificate"
+  local out=""
+  if ! out="$(docker exec "$ctlc" python -c "$_CERTS_PY" 2>&1)"; then
+    _err "certs: could not read the certificate inside '$ctlc':"
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    exit 1
+  fi
+
+  local bad=0 fp="" fixline="" tag="" text="" anchor=""
+  while IFS=$'\t' read -r tag text; do
+    case "$tag" in
+      OK)          _ok   "  $text" ;;
+      INFO)        printf '  %s\n' "$text" ;;
+      WARN)        _warn "  $text" ;;
+      BAD)         _err  "  $text" ;;
+      FIX)         fixline="$text" ;;
+      FINGERPRINT) fp="$text" ;;
+      ANCHOR)      anchor="$text" ;;
+      COUNT)       bad="$text" ;;
+    esac
+  done <<< "$out"
+
+  # --- the two pins that live outside the controller -----------------------
+  local slep_stale=0
+  local slepc; slepc="$(_p_container slep)"
+  if docker inspect "$slepc" >/dev/null 2>&1 \
+     && [[ "$(docker inspect -f '{{.State.Status}}' "$slepc" 2>/dev/null)" == "running" ]]; then
+    _hdr "SLEP's pinned copy"
+    local pins="" pname="" purl="" pb64="" pem="" v="" vst="" vdet=""
+    if pins="$(docker exec "$slepc" python -c "$_SLEP_PINS_PY" 2>/dev/null)" && [[ -n "$pins" ]]; then
+      while IFS=$'\t' read -r pname purl pb64; do
+        [[ -n "$pname" ]] || continue
+        if [[ -z "$pb64" ]]; then
+          printf '  %s (%s): no pinned certificate — it verifies against the public CA store\n' "$pname" "$purl"
+          continue
+        fi
+        pem="$(printf '%s' "$pb64" | base64 -d 2>/dev/null)" || pem=""
+        if [[ -z "$pem" ]]; then
+          _warn "  $pname ($purl): the pinned value is not a readable certificate"
+          slep_stale=1
+          continue
+        fi
+        v="$(printf '%s' "$pem" | _pin_verdict "$ctlc")" || v=""
+        vst="${v%%$'\t'*}"; vdet="${v#*$'\t'}"
+        case "$vst" in
+          match|ca)
+            _ok "  $pname ($purl): $vdet" ;;
+          stale)
+            _err "  $pname ($purl): pinned a DIFFERENT certificate — SLEP cannot talk to
+    this Controller until it re-pins. Every import and every VM build through it fails."
+            slep_stale=1 ;;
+          leaf)
+            _err "  $pname ($purl): $vdet.
+    SLEP cannot talk to this Controller until it re-pins."
+            slep_stale=1 ;;
+          unreadable)
+            _warn "  $pname ($purl): $vdet — not checked" ;;
+          *)
+            printf '  %s (%s): the pin could not be checked\n' "$pname" "$purl" ;;
+        esac
+      done <<< "$pins"
+    else
+      printf '  no Controller connection is configured in SLEP\n'
+    fi
+  fi
+
+  local agent_stale=0
+  if [[ -r "$_AGENT_PIN" ]]; then
+    _hdr "This host's own agent"
+    if ! _local_agent_here; then
+      printf '  %s exists, but no agent is installed on this host, so nothing reads it.\n' "$_AGENT_PIN"
+      printf '  Left behind by a manual copy; it is not a fault and --fix leaves it alone.\n'
+    else
+      local av="" avst="" avdet=""
+      av="$(_pin_verdict "$ctlc" < "$_AGENT_PIN")" || av=""
+      avst="${av%%$'\t'*}"; avdet="${av#*$'\t'}"
+      case "$avst" in
+        match|ca)
+          _ok "  $avdet" ;;
+        stale)
+          _err "  pinned a DIFFERENT certificate — this host has dropped out of its own
+    fleet and its agent will crash-loop on the TLS name check."
+          agent_stale=1 ;;
+        leaf)
+          _err "  $avdet.
+    This host has dropped out of its own fleet."
+          agent_stale=1 ;;
+        unreadable)
+          _warn "  $_AGENT_PIN: $avdet — not checked" ;;
+        *)
+          printf '  %s could not be checked\n' "$_AGENT_PIN" ;;
+      esac
+    fi
+  fi
+
+  # --- verdict --------------------------------------------------------------
+  echo
+  if [[ "${bad:-0}" == "0" && "$slep_stale" == "0" && "$agent_stale" == "0" ]]; then
+    _ok "Certificates are consistent across the platform."
+    return 0
+  fi
+  if [[ "$fix" == "0" ]]; then
+    _err "Certificate problems found."
+    [[ -n "$fixline" ]] && _warn "  $fixline"
+    _warn "  Fix all of it: $(basename "$0") certs --fix"
+    exit 1
+  fi
+
+  # --- fix ------------------------------------------------------------------
+  _hdr "Fixing"
+  local res="" verdict="" detail="" addrs="" retrusted=""
+  if ! res="$(docker exec "$ctlc" python -c "$_CERTS_FIX_PY" 2>&1)"; then
+    _err "certs: the repair failed inside '$ctlc':"
+    printf '%s\n' "$res" | sed 's/^/    /' >&2
+    exit 1
+  fi
+  verdict="$(printf '%s\n' "$res" | sed -n '1p')"
+  detail="$(printf '%s\n' "$res" | sed -n '2p')"
+  addrs="$(printf '%s\n' "$res" | sed -n '3p')"
+  retrusted="$(printf '%s\n' "$res" | sed -n '4p')"
+  if [[ "$verdict" != "fixed" ]]; then
+    _err "certs: ${detail:-the Controller refused to reissue its certificate}"
+    exit 1
+  fi
+  _ok "  reissued the Controller certificate for: $addrs"
+  [[ "$retrusted" == "1" ]] && _ok "  re-trusted this host's own agent"
+  _warn "  the Controller is restarting to serve it"
+
+  # Re-pin SLEP with the cert the Controller now serves. Without this, fixing
+  # the Controller BREAKS SLEP: its pin is now the old cert, and every call it
+  # makes fails verification. The regenerate button has always had this hole.
+  # Unconditional: the rotation just made every pin stale, including one that
+  # matched a moment ago. "Only if it was already wrong" would leave a working
+  # SLEP broken by the fix.
+  # Read the new LEAF ONCE, up front. It was read inside the SLEP branch, so a
+  # stack without SLEP skipped it -- and with it the verification below, which is
+  # the one check that matters whether or not SLEP exists.
+  #
+  # THE LEAF, NOT trust.crt. This read trust_bundle_bytes(), and under the local
+  # CA that is the CA, which broke both of the things it feeds:
+  #
+  #   * SLEP pins by SHA-256 OF THE CERTIFICATE IT IS GIVEN and compares that to
+  #     the leaf the Controller serves (controller_import._fingerprint ->
+  #     urllib3 assert_fingerprint). A CA fingerprint can never equal its leaf is,
+  #     so re-pinning SLEP to the CA did not leave it stale -- it broke it
+  #     permanently, by construction, on every reissue. Reported as
+  #     "Fingerprints did not match. Expected <the CA>, got <the leaf>".
+  #   * `want` below is compared against the fingerprint ON THE WIRE, which is
+  #     the leaf. CA vs leaf never matches, so a correct rotation fell into the
+  #     "STILL SERVING THE OLD CERTIFICATE" branch and exited 1.
+  #
+  # Both were invisible while trust.crt was a copy of a self-signed server.crt.
+  # The comment below has always said "the cert the Controller now serves"; the
+  # code fetched the anchor instead.
+  #
+  # Pinning the leaf costs nothing here because this re-pin is unconditional on
+  # every reissue -- SLEP is never left behind by a rotation it performed.
+  local pem=""
+  pem="$(docker exec "$ctlc" python -c '
+import sys
+sys.path.insert(0, "/app")
+from backend import tls_manager
+sys.stdout.write(tls_manager.CERT_FILE.read_text())
+' 2>/dev/null)" || pem=""
+  # KEEP ONLY THE FIRST BLOCK. server.crt is the leaf followed by the chain, and
+  # both things below want the leaf alone: SLEP fingerprints the first block it
+  # is given, and the wire serves the leaf. Done here in the shell rather than
+  # in the python above so the tests exercise it -- their fake `docker exec`
+  # answers with a file and never runs the python, so logic that lives in there
+  # is logic nothing checks.
+  pem="$(printf '%s\n' "$pem" | awk '
+    /-----BEGIN CERTIFICATE-----/ { f = 1 }
+    f { print }
+    /-----END CERTIFICATE-----/   { if (f) exit }')" || pem=""
+
+  if docker inspect "$slepc" >/dev/null 2>&1 && [[ -n "$pem" ]]; then
+    local rep=""
+    if rep="$(printf '%s' "$pem" | docker exec -i "$slepc" python -c "$_SLEP_REPIN_PY" 2>&1)"; then
+      printf '%s\n' "$rep" | sed -n 's/^repinned /  re-pinned SLEP: /p'
+      local n; n="$(printf '%s\n' "$rep" | sed -n 's/^count //p')"
+      [[ "${n:-0}" == "0" ]] && printf '  SLEP had nothing to re-pin\n'
+    else
+      _warn "  could not re-pin SLEP automatically — open its Controller"
+      _warn "    connection and reconnect it to capture the new certificate."
+    fi
+  fi
+
+  # VERIFY THAT THE CONTROLLER IS ACTUALLY SERVING IT.
+  #
+  # "the Controller is restarting to serve it" was asserted and never checked.
+  # restart_backend() runs in a daemon thread and swallows every failure: in a
+  # container it calls `supervisorctl restart backend` and, if that does not
+  # work, falls through to systemd paths that do not exist there and returns
+  # silently. So a reissue could leave new files on disk and the OLD certificate
+  # on the wire, while this command printed Done.
+  #
+  # That is not theoretical. It stranded a fleet: SLEP was re-pinned to the new
+  # cert (read from the FILE, correctly), the agents re-fetched what was being
+  # SERVED and got the old one unchanged, and enrolment then failed 0/4 with
+  # "the TLS certificate ... no longer matches the one SLEP pinned" -- a
+  # mismatch this command had created and reported as success.
+  #
+  # So: compare the fingerprint on the wire with the one on disk, and wait a
+  # little, because a restart is not instant.
+  local want="" got="" i=0
+  # `|| want=""`: under `set -e` a failing pipeline in an assignment aborts the
+  # function, and openssl exits non-zero on empty input -- so an unreadable or
+  # missing anchor would kill the command instead of skipping a probe.
+  want="$(printf '%s' "$pem" | openssl x509 -noout -fingerprint -sha256 2>/dev/null | tr -d ' ')" || want=""
+  if [[ -n "$want" ]]; then
+    local hostport="127.0.0.1:${SYSIBLE_CONTROLLER_PORT:-9000}"
+    # A restart is not instant, so poll. Overridable because 20 seconds is the
+    # right wait for an operator and the wrong one for a test suite.
+    local tries="${SYSIBLE_CERT_VERIFY_TRIES:-20}"
+    for ((i = 0; i < tries; i++)); do
+      got="$(docker exec "$ctlc" sh -c "echo | openssl s_client -connect $hostport 2>/dev/null \
+             | openssl x509 -noout -fingerprint -sha256 2>/dev/null" | tr -d ' ')" || got=""
+      [[ -n "$got" && "$got" == "$want" ]] && break
+      # Explicit `if` rather than `[[ ... ]] && sleep 1`: the latter is the last
+      # command in the loop body and its exit status is visible to `set -e`.
+      if [[ $((i + 1)) -lt $tries ]]; then sleep 1; fi
+    done
+    if [[ -z "$got" ]]; then
+      # The probe itself did not run -- no openssl in the image, docker exec
+      # refused, whatever. That is NOT evidence the cert is wrong, and failing
+      # closed here would break a working stack over a missing tool. Say that the
+      # one thing worth checking could not be checked.
+      _warn "  could not verify what the Controller is serving (the probe did not run)"
+      _warn "    check it by hand:  openssl s_client -connect <host>:9000 </dev/null"
+    elif [[ "$got" == "$want" ]]; then
+      _ok "  verified: the Controller is now SERVING the new certificate"
+    else
+      echo
+      _err "the Controller is STILL SERVING THE OLD CERTIFICATE."
+      _err "  The new one is on disk and SLEP has been re-pinned to it, so they"
+      _err "  disagree until the Controller actually restarts. Enrolment and"
+      _err "  every SLEP call will fail with a certificate mismatch until then."
+      _err "  Restart it and re-run this command:"
+      _err "    docker restart $ctlc && $(basename "$0") certs"
+      exit 1
+    fi
+  fi
+
+  echo
+  # WHAT THE FLEET HAS TO DO NOW depends on what it was pinned to BEFORE this
+  # ran, which is why `anchor` is captured from the audit above rather than read
+  # back afterwards (by now it is always the CA).
+  #
+  # This used to say "remote agents still need the new certificate" every single
+  # time. Under the local CA that is false for a routine reissue, and a warning
+  # that cries wolf on every run is one an operator learns to skip -- including
+  # the one time it mattered.
+  if [[ "${anchor:-}" == "local-ca" ]]; then
+    _ok "Done. The fleet needs NOTHING: agents pin this controller's CA, and"
+    _ok "  the CA did not change — only the server certificate it signs."
+  else
+    _ok "Done. This was the ONE-TIME MIGRATION onto a local CA."
+    _warn "  Every agent must be re-pinned once more, because the anchor itself"
+    _warn "  changed from the old certificate to the CA:"
+    _warn "    re-run the agent bundle on each host, or copy the new trust"
+    _warn "    bundle to /etc/sysible/controller.crt and restart sysible-agent."
+    _ok "  After this, reissuing the certificate no longer touches the fleet."
+  fi
+}
+
 usage() {
   local me; me="$(basename "$0")"
   cat <<EOF
@@ -2309,10 +3374,10 @@ ${BOLD}sysiblectl${RESET} — manage every Sysible product container from one CL
 IN PLACE. Your data volume is never touched, so DBs, TLS certs, keys, users and
 files survive every update.
 
-${BOLD}USAGE${RESET}  —  one syntax: a ${CYAN}target${RESET} and a command, in either order.
-  $me ${CYAN}<product|all>${RESET} <command> [args]   e.g. $me controller update
+${BOLD}USAGE${RESET}  —  ${BOLD}<command> <target>${RESET}. The command comes first.
   $me <command> ${CYAN}<product|all>${RESET} [args]   e.g. $me update controller
   $me <command>                        (no target)  → EVERY product
+  $me ${CYAN}<product|all>${RESET} <command> [args]   also accepted: $me controller update
   $me ${CYAN}<product|all>${RESET}                    (no command) → status
   $me                                  → status of every product
 
@@ -2352,6 +3417,19 @@ ${BOLD}COMMANDS${RESET}
   ${CYAN}backup${RESET}    Tarball the product's data volume(s) into the current directory.
   ${CYAN}destroy${RESET}   Remove the container. Add ${BOLD}-v${RESET} to ALSO delete its data volume.
 
+ ${BOLD}check the host${RESET}
+  ${CYAN}verify${RESET}    Check this machine is ready for engineering work — network, DNS,
+              SSH, container runtime, Ansible, Terraform/OpenTofu, Kubernetes
+              tooling, virtualisation, security posture, Controller reachability
+              and pending updates. Takes no product; pass --json for automation,
+              or --network/--containers/--virtualization/--security for one area.
+              This is 'sysible verify', which also still works under that name.
+  ${CYAN}certs${RESET}     Check the TLS certificate the Controller serves against every
+              address the platform publishes, and against the pinned copies of
+              it (new agent bundles, SLEP, this host's own agent). Add
+              ${BOLD}--fix${RESET} to reissue it and re-pin all three. Takes no product.
+              Run this first when hosts enrol and never register.
+
 ${BOLD}EXAMPLES — running things${RESET}
   $me start                         # bring up EVERY product
   $me stop                          # stop all of them
@@ -2373,6 +3451,10 @@ ${BOLD}EXAMPLES — status & logs${RESET}
   $me slep                          # short for: $me slep status
   $me controller logs               # follow Controller logs (last 200 lines)
   $me slop logs 1000                # follow gateway logs, last 1000 lines
+
+${BOLD}EXAMPLES — certificates${RESET}
+  $me certs                         # does the cert cover what agents are told to call?
+  $me certs --fix                   # reissue it + re-pin SLEP and the local agent
 
 ${BOLD}EXAMPLES — first run${RESET}
   sudo ./install.sh                 # (from the SLOP repo) the whole stack, easiest
@@ -2427,7 +3509,8 @@ ${BOLD}NOTES${RESET}
   • 'up' and 'build' are accepted as 'rebuild' for old scripts, and say so.
   • Docker socket denied? The tool re-runs itself under sudo automatically. To
     skip sudo: sudo usermod -aG docker \$USER  then log out/in (or: newgrp docker).
-  • First time on a box: ${BOLD}sudo ./deploy/sysiblectl install${RESET}, then run '$me …' anywhere.
+  • First time on a box: ${BOLD}sudo $me first-run${RESET} — installs the WHOLE platform
+    (apps + gateway + IdP, one checkout). ${BOLD}install${RESET} only puts this CLI on your PATH.
 EOF
 }
 
@@ -2483,7 +3566,18 @@ _dispatch() {
     return
   fi
 
-  if [[ "$target" == "all" ]]; then p_all "$cmd" "$@"; else "p_$cmd" "$target" "$@"; fi
+  if [[ "$target" == "all" ]]; then
+    p_all "$cmd" "$@"
+  else
+    # A named app on an integrated host means slop; see _slop_covers.
+    if _slop_covers "$cmd" "$target"; then
+      _warn "This host runs $target inside the SLOP project, so there is no $target"
+      _warn "  checkout of its own to $cmd. Doing '$cmd' on slop instead, which covers"
+      _warn "  the Controller, SLEP and Connect together."
+      target=slop
+    fi
+    "p_$cmd" "$target" "$@"
+  fi
 }
 
 main() {
@@ -2494,6 +3588,36 @@ main() {
   case "$a1" in
     ""|help|-h|--help) usage; return 0 ;;
     uninstall)         cmd_uninstall; return 0 ;;
+    certs|cert)
+      # Host-level, like `verify`: it audits the TLS identity shared by every
+      # product (Controller cert, SLEP's pin, this host's agent pin), so it
+      # takes no product name and never goes through target parsing.
+      shift || true
+      cmd_certs "$@"; return 0 ;;
+    first-run|firstrun|first_run)
+      # Everything after the verb is passed through to the installer (e.g. --integrated
+      # is already implied; --help belongs to install.sh from here on).
+      shift || true
+      cmd_first_run "$@"; return 0 ;;
+    verify)
+      # `sysible verify` checks the HOST -- network, DNS, SSH, container runtime,
+      # Ansible, Terraform/OpenTofu, Kubernetes tooling, virtualisation, security
+      # posture, Controller reachability, pending updates. It is not a per-product
+      # command and never takes a product, so it is handled here with the other
+      # host-level verbs rather than going through target parsing.
+      #
+      # Absorbed because two CLIs on one box, one called `sysible` and one called
+      # `sysiblectl`, is a coin toss every time: the verb you want is under
+      # whichever name you did not type. `sysible verify` still works -- it is the
+      # program this runs -- so nothing an operator already knows stops working.
+      shift || true
+      if ! command -v sysible >/dev/null 2>&1; then
+        _err "'verify' runs 'sysible verify', and 'sysible' is not on this host's PATH."
+        _err "  It ships in the sysible-server-cli / sysible-workstation-cli package,"
+        _err "  so a host running only the platform containers will not have it."
+        exit 1
+      fi
+      exec sysible verify "$@" ;;
     install)
       # `install` means ONE thing now: put this CLI on your PATH. It used to mean
       # that with no argument and "build this product from source" with one —
@@ -2532,7 +3656,7 @@ main() {
     fi
   else
     _err "unknown or ambiguous: '$a1${a2:+ $a2}'"
-    _err "Write it as: $(basename "$0") <product|all> <command>   (either order)"
+    _err "Write it as: $(basename "$0") <command> <product|all>   (the reverse also works)"
     _err "  products: $PRODUCTS all"
     _err "  commands: $KNOWN_CMDS"
     echo >&2

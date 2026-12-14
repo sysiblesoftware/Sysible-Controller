@@ -19,7 +19,30 @@ BASE_URL = os.getenv("SYSIBLE_API_URL", "https://127.0.0.1:9000")
 
 _API_KEY_FILE = Path(os.getenv("SYSIBLE_API_KEY_FILE", "/opt/sysible/api_key.txt"))
 
-_CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", "/opt/sysible/certs/server.crt")
+def _default_ca_cert() -> str:
+    """The TRUST ANCHOR, not the leaf -- and the difference is total.
+
+    This defaulted to server.crt, which worked only while the leaf was
+    self-signed and therefore its own anchor. Once the controller moved to a
+    local CA the leaf stopped being self-signed, and a CA-ISSUED LEAF CANNOT
+    ANCHOR ITSELF: OpenSSL looks for its issuer, does not find it in the bundle,
+    and fails every handshake with "unable to get local issuer certificate".
+
+    That took the whole console down -- every page rendered and every
+    round-trip to the backend returned "Controller unreachable." -- because the
+    BFF verifies with this path. refresh_local_agent_trust() already warns about
+    exactly this failure for the agent's pin; the client's was missed.
+
+    trust.crt is correct in both worlds: under the CA it IS the CA, and on a
+    legacy self-signed install tls_manager writes the leaf there. server.crt
+    remains the fallback for an install old enough to have no trust.crt at all.
+    """
+    base = Path(os.getenv("SYSIBLE_CERT_DIR", "/opt/sysible/certs"))
+    trust = base / "trust.crt"
+    return str(trust if trust.exists() else base / "server.crt")
+
+
+_CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", _default_ca_cert())
 
 # TLS trust is PINNED to the controller's cert. If the pin file is missing on an
 # https:// endpoint we FAIL CLOSED — falling back to system-CA verification would
@@ -695,6 +718,27 @@ def whoami():
 
 def list_administrators():
     return _request("GET", "/admin/administrators").get("administrators", [])
+
+
+# ---- service accounts: named, revocable API identities ---------------------
+def list_service_accounts():
+    return _request("GET", "/admin/service-accounts").get("accounts", [])
+
+
+def create_service_account(name: str, description: str = ""):
+    """Returns the whole payload, INCLUDING the one-time key. The caller has to
+    hand that key straight to the operator: nothing can read it back."""
+    return _request("POST", "/admin/service-accounts",
+                    json={"name": name, "description": description})
+
+
+def set_service_account_disabled(sid: int, disabled: bool):
+    return _request("POST", f"/admin/service-accounts/{int(sid)}/disabled",
+                    json={"disabled": bool(disabled)})
+
+
+def delete_service_account(sid: int):
+    return _request("DELETE", f"/admin/service-accounts/{int(sid)}")
 
 
 def add_administrator(username: str, password: str, actor: str = "", role: str = "sysadmin"):

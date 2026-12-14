@@ -123,10 +123,24 @@ def test_start_is_the_one_that_brings_a_product_up(src):
 
 def test_start_says_when_it_is_about_to_take_minutes(src):
     """A command that usually returns in seconds and occasionally takes five
-    minutes has to say which one this is before it begins."""
+    minutes has to say which one this is before it begins.
+
+    Asserted on the INTENT, not the old wording. This used to require the exact
+    words "not built yet" and "takes a few minutes" -- which was the message
+    asserting a build it had not checked for. On a host whose images are already
+    in the local store p_rebuild answers "starting without a rebuild", so the
+    claim was contradicted two lines later, and one real install read as five.
+    What matters is that both outcomes are named before the work starts."""
     fn = src[src.index("p_start() {"):]
     fn = fn[:fn.index("\n}\n") + 3]
-    assert "not built yet" in fn and "takes a few minutes" in fn
+    assert "minutes" in fn, "start never warns that this can take minutes"
+    assert "seconds" in fn, (
+        "start warns about minutes without saying the other case is seconds, so "
+        "every bring-up reads as a long one"
+    )
+    assert "not built yet — building it from source" not in fn, (
+        "start promises a build before anything has checked whether one is needed"
+    )
 
 
 def test_install_no_longer_means_two_things(src):

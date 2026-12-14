@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import secrets
 import hmac
 import ipaddress
 import json
@@ -788,6 +789,42 @@ def init_db():
         updated_at REAL
     )
     """)
+
+    # -----------------------------------------------------
+    # Service accounts — named, revocable API identities
+    # -----------------------------------------------------
+    # Until now the Controller had exactly ONE API credential: the machine key in
+    # /opt/sysible/api_key.txt, generated on first run. It works, but it is a
+    # single shared secret with no name, no owner, no individual revocation and
+    # no way to tell two callers apart in the audit log -- so every automated
+    # action was attributed to "an API key", and taking one integration's access
+    # away meant rotating the key for all of them.
+    #
+    # A service account is that credential with an identity attached. The key is
+    # stored hashed (the same _token_at_rest the admin sessions use), so a leaked
+    # database snapshot yields nothing usable, and it is shown to the operator
+    # exactly once at creation -- there is no endpoint that can read it back.
+    #
+    # key_prefix is the first 10 characters, kept in CLEAR on purpose: it is how a
+    # row is identified in a list and how a key found in someone's CI config is
+    # matched to the account to revoke. It is not secret and cannot authenticate.
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS service_accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        description TEXT DEFAULT '',
+        key_hash TEXT NOT NULL,
+        key_prefix TEXT NOT NULL DEFAULT '',
+        created REAL,
+        created_by TEXT,
+        last_used REAL,
+        disabled INTEGER NOT NULL DEFAULT 0
+    )
+    """)
+    # Looking a key up happens on EVERY authenticated API request, so it must not
+    # be a table scan.
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_service_accounts_hash"
+                " ON service_accounts(key_hash)")
 
     conn.commit()
     # One-time backfill of the chain over any rows that predate this upgrade, in
@@ -3330,3 +3367,110 @@ def list_results(host_id, limit=50, kind=None, task_id=None):
 # INITIALIZE DATABASE ON IMPORT
 # =========================================================
 init_db()
+
+
+# =========================================================
+# SERVICE ACCOUNTS — named, revocable API identities
+# =========================================================
+# See the table definition in init_db() for why these exist. The short version:
+# the Controller had one unnamed shared API key, so nothing could be revoked
+# individually and the audit log could not tell two callers apart.
+
+SERVICE_KEY_PREFIX = "sysa_"          # so a leaked key is recognisable as ours
+_SERVICE_PREFIX_LEN = 10              # characters kept in clear, for display
+
+
+def _service_row(r):
+    d = dict(r)
+    d.pop("key_hash", None)           # never leaves this module
+    d["disabled"] = bool(d.get("disabled"))
+    return d
+
+
+def create_service_account(name, description="", created_by=""):
+    """Mint a service account. Returns (row, key) and the KEY IS RETURNED ONCE --
+    only its hash is stored, and nothing can read it back afterwards.
+
+    Raises ValueError on a blank or duplicate name: an account nobody can name is
+    one nobody can revoke, which is the whole problem this replaces.
+    """
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("A service account needs a name.")
+    key = SERVICE_KEY_PREFIX + secrets.token_urlsafe(32)
+    conn = _connect()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO service_accounts(name, description, key_hash, key_prefix,"
+            " created, created_by, disabled) VALUES(?,?,?,?,?,?,0)",
+            (name, (description or "").strip(), _token_at_rest(key),
+             key[:_SERVICE_PREFIX_LEN], time.time(), created_by or ""))
+    except sqlite3.IntegrityError:
+        conn.close()
+        raise ValueError(f"A service account named '{name}' already exists.")
+    sid = cur.lastrowid
+    conn.commit()
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM service_accounts WHERE id=?", (sid,)).fetchone()
+    out = _service_row(row)
+    conn.close()
+    return out, key
+
+
+def list_service_accounts():
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute("SELECT * FROM service_accounts ORDER BY name COLLATE NOCASE").fetchall()
+    conn.close()
+    return [_service_row(r) for r in rows]
+
+
+def get_service_account(sid):
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    r = conn.execute("SELECT * FROM service_accounts WHERE id=?", (int(sid),)).fetchone()
+    conn.close()
+    return _service_row(r) if r else None
+
+
+def resolve_service_account(key):
+    """The account a presented key belongs to, or None.
+
+    A DISABLED account resolves to None: pausing one has to take effect on the
+    next request, not whenever someone remembers to delete it. `last_used` is
+    stamped on every successful resolve so an operator can see which accounts are
+    still in use before revoking one -- the question you always have and never
+    have an answer to.
+    """
+    if not key or not isinstance(key, str):
+        return None
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM service_accounts WHERE key_hash=? AND disabled=0",
+                (_token_at_rest(key),))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return None
+    cur.execute("UPDATE service_accounts SET last_used=? WHERE id=?", (time.time(), row["id"]))
+    conn.commit()
+    out = _service_row(row)
+    conn.close()
+    return out
+
+
+def set_service_account_disabled(sid, disabled):
+    conn = _connect()
+    conn.execute("UPDATE service_accounts SET disabled=? WHERE id=?",
+                 (1 if disabled else 0, int(sid)))
+    conn.commit()
+    conn.close()
+
+
+def delete_service_account(sid):
+    conn = _connect()
+    conn.execute("DELETE FROM service_accounts WHERE id=?", (int(sid),))
+    conn.commit()
+    conn.close()

@@ -231,6 +231,16 @@ export const api = {
   controllerLog: (lines = 400) => req(`/api/controller-log?lines=${lines}`),
   // Settings
   admins: () => req("/api/admins"),
+  // Service accounts — named, revocable API identities. createServiceAccount
+  // returns the one-time key in its payload; the caller must show it and must
+  // not store it anywhere.
+  serviceAccounts: () => req("/api/service-accounts"),
+  createServiceAccount: (name, description) =>
+    req("/api/service-accounts", { method: "POST", body: { name, description } }),
+  setServiceAccountDisabled: (id, disabled) =>
+    req(`/api/service-accounts/${id}/disabled`, { method: "POST", body: { disabled } }),
+  deleteServiceAccount: (id) =>
+    req(`/api/service-accounts/${id}`, { method: "DELETE" }),
   addAdmin: (username, password, role) =>
     req("/api/admins", { method: "POST", body: { username, password, role } }),
   removeAdmin: (username) =>

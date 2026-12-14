@@ -197,7 +197,19 @@ def restore_payload(host_id: str, restore_id: int):
         # instead, so reading the original name covers every build.
         return r.headers.get(f"X-Flashback-{suffix}") or ""
 
-    return {"path": _hdr("Path"), "sha256": _hdr("Sha256")}, r.content
+    # Mode rides as four octal digits ("0644"), and is ABSENT when the snapshot
+    # recorded none -- an older Flashback, or a capture from before it was kept.
+    # Relayed as the string it arrived as: parsing it here would give two places
+    # an opinion about the notation, and one of them would eventually be wrong.
+    meta = {"path": _hdr("Path"), "sha256": _hdr("Sha256")}
+    # ABSENT, not empty. The wire says "no mode recorded" by omitting the header;
+    # this says it by omitting the key. One rule instead of two -- and an older
+    # Flashback then yields exactly the meta this returned before the mode
+    # existed, which is what keeps the rename-compatibility test honest.
+    mode = _hdr("Mode")
+    if mode:
+        meta["mode"] = mode
+    return meta, r.content
 
 
 def ack_restore(host_id: str, restore_id: int, ok: bool = True) -> dict:

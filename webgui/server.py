@@ -2904,6 +2904,7 @@ def download_docs(which: str = "full", user: str = Depends(require_login)):
     later). See /api/docs/view to read it in the browser."""
     return _doc_response(which, inline=False)
 
+
 # The documents link EACH OTHER by filename: the Quickstart ends with a link to
 # "Sysible_Controller_Documentation.html". Saved to disk side by side -- which is
 # what the offline manual exists for -- that resolves. Served from /api/docs/view
@@ -2936,7 +2937,6 @@ def docs_by_filename(filename: str, user: str = Depends(require_login)):
                             detail="Documentation file is not bundled with this install.")
     return FileResponse(str(path), media_type="text/html", filename=filename,
                         content_disposition_type="inline")
-
 
 
 # ----------------------------------------------------------------------
@@ -3734,6 +3734,46 @@ def list_admins(request: Request, user: str = Depends(require_login)):
     return _wrap(lambda: _as_admin(request, lambda: {"administrators": api.list_administrators()}))
 
 
+# ---- service accounts: named, revocable API identities ---------------------
+# Superuser-gated on the controller, so these pass the admin token through the
+# same _as_admin path the administrator roster uses. Minting an API credential is
+# granting access; a sysadmin must not be able to do it or to read the list.
+@app.get("/api/service-accounts")
+def list_service_accounts(request: Request, user: str = Depends(require_login)):
+    return _wrap(lambda: _as_admin(request, lambda: {"accounts": api.list_service_accounts()}))
+
+
+class ServiceAccountCreate(BaseModel):
+    name: str
+    description: str = ""
+
+
+@app.post("/api/service-accounts")
+def create_service_account(body: ServiceAccountCreate, request: Request,
+                           user: str = Depends(require_login_changed)):
+    """The response carries the one-time key. It is NOT logged here and not
+    stored: the console shows it once and the operator copies it or loses it."""
+    return _wrap(lambda: _as_admin(request, lambda: api.create_service_account(
+        body.name, body.description)))
+
+
+class ServiceAccountDisabled(BaseModel):
+    disabled: bool
+
+
+@app.post("/api/service-accounts/{sid}/disabled")
+def set_service_account_disabled(sid: int, body: ServiceAccountDisabled, request: Request,
+                                 user: str = Depends(require_login_changed)):
+    return _wrap(lambda: _as_admin(request, lambda: api.set_service_account_disabled(
+        sid, body.disabled)))
+
+
+@app.delete("/api/service-accounts/{sid}")
+def delete_service_account(sid: int, request: Request,
+                           user: str = Depends(require_login_changed)):
+    return _wrap(lambda: _as_admin(request, lambda: api.delete_service_account(sid)))
+
+
 class AdminCreate(BaseModel):
     username: str
     password: str
@@ -3997,8 +4037,8 @@ def repair_agent_trust(body: RepairTrustBody, request: Request,
     """Re-trust every enrolled agent from one set of SSH credentials.
 
     Superuser-only, and the credentials are passed straight through -- nothing
-    here stores them. The controller refuses the whole operation when its own
-    certificate cannot be verified at the address agents dial, which is the one
+    here stores them. The controller refuses the whole operation when
+    cert_health reports anything that stops a TLS handshake, which is the one
     case where pushing an anchor to the entire fleet changes nothing."""
     return _wrap(lambda: _as_admin(request, lambda: api.repair_agent_trust(
         body.username, body.password, body.hosts, body.relay, body.restart_agent)))
@@ -5257,7 +5297,15 @@ if _FRONTEND_DIST.exists():
         if index.exists():
             prefix = _mount_prefix(request)
             if not prefix:
-                return FileResponse(index)
+                # no-store HERE TOO, not only on the proxied branch below. Every
+                # bundle is content-hashed, so after a rebuild the names in a
+                # cached index.html no longer exist and the page renders an empty
+                # #root -- a blank console. The proxied branch has carried
+                # no-store for a while; reached directly on :8800 this one did
+                # not, so the same update could blank one and not the other. That
+                # asymmetry is exactly what happened to SLEP, whose console had
+                # no such header on any path.
+                return FileResponse(index, headers={"Cache-Control": "no-store"})
             # <base> must precede the first relative URL in the head, and the
             # built index.html uses relative asset paths, so it goes straight
             # after <head>. With it, "./assets/x.js" resolves to

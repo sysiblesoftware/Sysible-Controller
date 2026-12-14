@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 
-from backend.agent_bundle import mint_agent_bundle, detect_local_ips, resolve_controller_addresses, bundle_addresses
+from backend.agent_bundle import mint_agent_bundle, detect_local_ips, resolve_controller_addresses, bundle_addresses, required_cert_addresses
 from backend import self_address
 from backend.auth import require_api_key, require_superuser, require_activity_viewer, acting_admin_name
 from backend.db import (
@@ -300,8 +300,14 @@ def require_api_key_or_gateway(request: Request):
     shared-secret path proves the request transited the gateway (the same trust boundary
     the console SSO exchange uses); superuser-gated routes keep their own admin-token
     check on top, so this only opens the api-key floor, never the role floor."""
-    from backend.auth import valid_api_key
-    if valid_api_key(request.headers.get("x-api-key")):
+    # api_caller, not valid_api_key: it accepts the machine key OR a named
+    # service account. Checking only the machine key here would accept a service
+    # account on every route gated by require_api_key and 401 it on the fleet and
+    # remote-transport routes gated by this one -- a credential that works on
+    # some of the API is worse than one that works on none of it, because the
+    # failure looks like a bug in the caller.
+    from backend.auth import api_caller
+    if api_caller(request.headers.get("x-api-key")):
         return
     if _gateway_secret_ok(request):
         return
@@ -465,6 +471,78 @@ def verify_agent(host_id: str, agent_secret: str):
 
     if not agent_secret_matches(host_id, agent_secret):
         raise HTTPException(status_code=401, detail="Invalid agent secret")
+
+
+# =========================================================
+# SERVICE ACCOUNTS (superuser-only)
+# =========================================================
+# Named, individually revocable API identities. They replace reaching for the one
+# machine key in /opt/sysible/api_key.txt for every integration: that key has no
+# name, no owner and no individual revocation, so the audit log could only ever
+# say "an API key" and taking one integration's access away meant rotating the
+# credential for all of them.
+#
+# SCOPE IS THE API-KEY FLOOR, DELIBERATELY NOT THE ROLE FLOOR. A service account
+# satisfies require_api_key; it does NOT satisfy require_superuser, whose comment
+# spells out why that separation exists. Handing automation the superuser role is
+# a decision with real consequences and it is not made implicitly here.
+#
+# Managing them is itself superuser work -- minting an API credential is granting
+# access -- so these routes carry both gates, like every other admin route.
+@app.get("/admin/service-accounts",
+         dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def list_service_accounts_route():
+    from backend.db import list_service_accounts
+    return {"accounts": list_service_accounts()}
+
+
+@app.post("/admin/service-accounts",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def create_service_account_route(body: dict = Body(...),
+                                 actor: str = Depends(acting_admin_name)):
+    """Mint one. THE KEY IS IN THIS RESPONSE AND NOWHERE ELSE -- only its hash is
+    stored, and no endpoint can read it back. Said plainly in the payload so the
+    console can say it to the operator before they close the dialog."""
+    from backend.db import create_service_account, log_activity
+    try:
+        account, key = create_service_account(
+            (body or {}).get("name"), (body or {}).get("description", ""), actor)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    log_activity(actor, "", f"created service account '{account['name']}'",
+                 source="service-accounts")
+    return {"account": account, "key": key,
+            "note": "This key is shown once. Store it now — it cannot be retrieved."}
+
+
+@app.post("/admin/service-accounts/{sid}/disabled",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def set_service_account_disabled_route(sid: int, body: dict = Body(...),
+                                       actor: str = Depends(acting_admin_name)):
+    """Pause or resume one. Disabling takes effect on the NEXT request, because
+    resolve_service_account refuses a disabled row rather than filtering later."""
+    from backend.db import get_service_account, set_service_account_disabled, log_activity
+    acct = get_service_account(sid)
+    if not acct:
+        raise HTTPException(status_code=404, detail="No such service account.")
+    disabled = bool((body or {}).get("disabled"))
+    set_service_account_disabled(sid, disabled)
+    log_activity(actor, "", f"{'disabled' if disabled else 'enabled'} service "
+                            f"account '{acct['name']}'", source="service-accounts")
+    return {"status": "ok", "disabled": disabled}
+
+
+@app.delete("/admin/service-accounts/{sid}",
+            dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def delete_service_account_route(sid: int, actor: str = Depends(acting_admin_name)):
+    from backend.db import get_service_account, delete_service_account, log_activity
+    acct = get_service_account(sid)
+    if not acct:
+        raise HTTPException(status_code=404, detail="No such service account.")
+    delete_service_account(sid)
+    log_activity(actor, "", f"deleted service account '{acct['name']}'",
+                 source="service-accounts")
+    return {"status": "deleted"}
 
 
 # =========================================================
@@ -2363,8 +2441,12 @@ def agent_config_restore_payload(host_id: str, restore_id: int,
         # life; the two days it was called Baseline it sent X-Baseline-*
         # alongside, never instead. Every agent build reads X-Flashback-*, so
         # this reaches all of them — including hosts powered off for weeks.
+        # Mode only when there is one. An empty X-Flashback-Mode would read to
+        # the agent as a recorded mode rather than as a snapshot that never had
+        # one, and those two must not look alike: only the second may fall back.
         headers={"X-Flashback-Path": meta["path"],
-                 "X-Flashback-Sha256": meta["sha256"]},
+                 "X-Flashback-Sha256": meta["sha256"],
+                 **({"X-Flashback-Mode": meta["mode"]} if meta.get("mode") else {})},
     )
 
 
@@ -3063,7 +3145,7 @@ def set_controller_config_route(body: SetControllerConfigRequest):
         from backend import tls_manager
         new_addrs = set(resolve_controller_addresses(result))
         if new_addrs and new_addrs != old_addrs:
-            if tls_manager.current_is_self_signed():
+            if tls_manager.current_is_ours_to_reissue():
                 # Do NOT regenerate the live cert here. uvicorn only rereads its
                 # cert on restart, so overwriting the served cert/trust now —
                 # while the OLD cert is still being served — leaves every TLS
@@ -3265,37 +3347,28 @@ def regenerate_self_signed_route():
     a hostname mismatch) — unlike the automatic regen on an address change, this
     works even when the config is already saved at the new value. Refuses to clobber
     an imported PKI certificate (regenerate that from your CA instead)."""
-    if not tls_manager.current_is_self_signed():
+    if not tls_manager.current_is_ours_to_reissue():
         raise HTTPException(
             status_code=400,
             detail="A custom (PKI) certificate is installed — regenerating a self-signed "
                    "cert would replace it. Import an updated PKI cert instead.",
         )
-    # Cover BOTH the admin's saved address AND every current NIC IP. If the box's
-    # address changed (e.g. a new DHCP lease) the saved value is stale, and a cert
-    # whose SAN omits the live IP is exactly why agents hit a hostname mismatch —
-    # so clicking "Regenerate" appeared to "do nothing". Union (saved first) keeps
-    # any admin-set hostname/public IP while also covering where the box actually
-    # answers now, so the reissued cert matches the controller's real address.
-    addresses = list(resolve_controller_addresses(get_controller_config()))
-    for ip in detect_local_ips():
-        if ip not in addresses:
-            addresses.append(ip)
-    # Keep the INTERNAL service hostnames (SYSIBLE_TLS_HOSTS) in the SANs too, so a
-    # reissued cert still covers the names the BFF/agents connect by — in a container
-    # the console reaches the controller as https://controller:9000, and dropping
-    # 'controller'/'localhost' from the cert breaks every call after a regen. No-op
-    # when the var is unset (a normal host install).
-    for h in (os.getenv("SYSIBLE_TLS_HOSTS") or "").split(","):
-        h = h.strip()
-        if h and h not in addresses:
-            addresses.append(h)
+    # ONE definition of what the cert must cover, shared with `sysiblectl certs`,
+    # so the check and the regenerate can never disagree about the answer.
+    addresses = required_cert_addresses(get_controller_config())
     if not addresses:
         raise HTTPException(
             status_code=400,
             detail="Set the controller Hostname/IP first so the certificate can cover it.",
         )
-    info = tls_manager.regenerate_self_signed(hostnames=addresses)
+    try:
+        info = tls_manager.reissue_server_cert(hostnames=addresses)
+    except RuntimeError as e:
+        # The local CA is unusable -- ca.crt present, its key gone. Reissuing
+        # would mint a new CA over the one the fleet is pinned to and break every
+        # agent at once, so tls_manager refuses. Surface that as a 400 with the
+        # explanation rather than a 500 with none.
+        raise HTTPException(status_code=400, detail=str(e))
     # Re-trust the controller's OWN agent in place: a rotated self-signed cert
     # invalidates every pin, so without this the controller drops out of its own
     # fleet the instant you regenerate ("regenerate killed the enrollment").
@@ -3521,12 +3594,40 @@ def controller_update_log_route(lines: int = 400):
     return {"log": _read_update_log(lines)}
 
 
-@app.get("/controller-config/tls/trust-bundle", dependencies=[Depends(require_api_key)])
+@app.get("/controller-config/tls/trust-bundle")
 def download_trust_bundle_route():
     """Current trust.crt content - what an admin hands to GUI
     machines/agents that were enrolled before this cert was installed,
     so they can refresh their pinned copy by hand (new agent bundles
-    pick this up automatically already - see backend/agent_bundle.py)."""
+    pick this up automatically already - see backend/agent_bundle.py).
+
+    DELIBERATELY UNAUTHENTICATED, with the owner's sign-off. A trust anchor is
+    public material: it is the certificate this Controller asks everyone to
+    pin, it ships in every agent bundle, and the console offers it as a
+    download. It carries a public key, a name and a validity window, and no
+    secret whatsoever.
+
+    It reveals strictly LESS than the TLS handshake on this same port already
+    gives any caller unasked -- the server certificate, with every hostname and
+    IP in its SAN.
+
+    It has to be reachable without a key because the first thing a client needs
+    it for is establishing trust, which is the very thing it would need in
+    order to send a key safely. While this required one, Sysible Connect could
+    not bootstrap at all: it pinned the leaf it was served, which stopped being
+    verifiable the moment this Controller began issuing leaves from a local CA,
+    and reported
+
+        certificate verify failed: unable to get local issuer certificate
+
+    Requiring the key was also actively worse than not: the only way a client
+    could fetch this is over a connection it cannot yet verify, so the rule put
+    a credential on exactly the hop where a man in the middle could take it.
+
+    What a client pins is still its own decision. It should accept this only
+    after checking the anchor actually signed the certificate it was served --
+    which is what Connect's _trust_anchor() does.
+    """
 
     try:
         data = tls_manager.trust_bundle_bytes()

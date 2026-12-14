@@ -6,15 +6,20 @@ online", after a certificate rotation left a fleet unable to verify the
 controller and the only cure on offer was copying a file onto each host by hand.
 
 THE PRE-FLIGHT IS THE POINT, and it is why this is not just a loop. The incident
-behind it had THREE faults stacked, and only the last one explained why nothing
+behind it had three faults stacked, and only the last explained why nothing
 helped: a containerised controller issues its certificate from the container's
 own hostname and bridge IP, while agents are told to dial the Docker host's
 address. No trust anchor bridges that. A button that fanned out regardless would
 have reported forty successes and left the fleet exactly as dead -- which is the
 shape of the whole incident, where every step reported success.
 
-So the route refuses before it connects to anything when the controller cannot
-be verified at the address its own agents are given, and names the fix.
+THE PRE-FLIGHT ASKS cert_health, NOT ITSELF. A first draft of this route carried
+its own SAN comparison, which is the drift cert_health's docstring warns about in
+so many words: "a checker that computed the set a second time would be free to
+drift from the thing that actually issues the cert, and then confidently clear a
+cert the next regenerate would change." cert_health also checks what it cannot --
+the certificate uvicorn is SERVING against the one on disk, the anchor against
+the cert it anchors, and expiry.
 
 And each host's repair ends by asking OpenSSL, ON THAT HOST, whether the anchor
 now on disk actually verifies the controller. "File written, service restarted"
@@ -25,55 +30,75 @@ Run: pytest tests/test_one_button_puts_stranded_agents_back_online.py
 """
 import pytest
 
-from backend import tls_manager
+
+# ------------------------------------------------------------- the pre-flight
+
+def _call_repair(monkeypatch, problems, roster=None):
+    """Run the route with cert_health stubbed, without touching a host."""
+    import backend.remote_routes as rr
+    from backend import cert_health, db, tls_manager
+    from backend.models.remote_models import RepairTrustRequest
+    monkeypatch.setattr(tls_manager, "trust_bundle_bytes",
+                        lambda: b"-----BEGIN CERTIFICATE-----\nx\n")
+    monkeypatch.setattr(cert_health, "report", lambda cfg=None: {
+        "problems": problems, "san_dns": ["controller"], "san_ips": ["192.168.8.247"]})
+    monkeypatch.setattr(db, "list_agents",
+                        lambda: roster if roster is not None
+                        else [{"host_id": "h1", "hostname": "a", "ip": "10.0.0.5"}])
+    monkeypatch.setattr(rr, "_repair_one",
+                        lambda *a, **k: {"host": "10.0.0.5", "ok": True,
+                                         "stage": "verified", "detail": "ok"})
+    return rr.repair_trust(RepairTrustRequest(password="pw"))
 
 
-# ----------------------------------------------- the certificate/address check
-
-@pytest.mark.parametrize("addr,san,ok", [
-    ("192.168.8.247", ["localhost", "192.168.8.247"], True),
-    ("192.168.8.247", ["localhost", "127.0.0.1", "172.18.0.2"], False),
-    ("controller.example.com", ["controller.example.com"], True),
-    ("host.example.com", ["*.example.com"], True),
-    ("example.com", ["*.example.com"], False),      # a wildcard matches one label
-    ("192.168.8.247", [], False),                   # no SAN at all
-    ("", ["192.168.8.247"], False),                 # nothing configured to check
-])
-def test_serves_address_answers_the_question_tls_asks(monkeypatch, addr, san, ok):
-    monkeypatch.setattr(tls_manager, "served_san_names", lambda: san)
-    got, why, back = tls_manager.serves_address(addr)
-    assert got is ok, f"{addr!r} against {san}: {why}"
-    assert back == san
-    if not ok:
-        assert why, "a refusal with no reason is a refusal nobody can act on"
+def test_it_refuses_before_touching_a_host_when_the_cert_is_unusable(monkeypatch):
+    """THE POINT. Forty successes that change nothing is the failure mode this
+    whole incident had."""
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as e:
+        _call_repair(monkeypatch, [
+            {"code": "san_missing_address",
+             "detail": "the certificate does not cover 192.168.8.247"}])
+    assert e.value.status_code == 409
+    assert "192.168.8.247" in e.value.detail, e.value.detail
+    assert "change nothing" in e.value.detail, (
+        "the refusal does not say that pushing an anchor would not help, which "
+        "is the thing an operator is about to try again")
+    assert "certs --fix" in e.value.detail, "the refusal does not name the fix"
 
 
-@pytest.mark.parametrize("pasted", [
-    "https://192.168.8.247:9000",
-    "192.168.8.247:9000",
-    "https://192.168.8.247",
-    "192.168.8.247/",
-])
-def test_an_address_pasted_as_a_url_is_still_compared_as_a_host(monkeypatch, pasted):
-    """The console shows the controller as a URL, so that is what gets pasted
-    into the field. Comparing 'https://host:9000' against a SAN matches nothing
-    and would report a healthy controller as broken."""
-    monkeypatch.setattr(tls_manager, "served_san_names", lambda: ["192.168.8.247"])
-    ok, why, _ = tls_manager.serves_address(pasted)
-    assert ok, why
+def test_it_proceeds_when_cert_health_is_clean(monkeypatch):
+    out = _call_repair(monkeypatch, [])
+    assert out["attempted"] == 1 and out["repaired"] == 1, out
+    assert out["certificate_covers"], "the result does not say what the cert covers"
 
 
-def test_the_refusal_names_the_address_and_what_the_cert_does_cover(monkeypatch):
-    monkeypatch.setattr(tls_manager, "served_san_names",
-                        lambda: ["localhost", "172.18.0.2"])
-    ok, why, _ = tls_manager.serves_address("192.168.8.247")
-    assert not ok
-    assert "192.168.8.247" in why, why
-    assert "172.18.0.2" in why, "the message does not say what the cert DOES cover"
-    assert "Regenerate" in why, "the message does not say how to fix it"
-    assert "cannot fix this" in why, (
-        "the message does not say that pushing an anchor will not help, which is "
-        "the thing an operator is about to try for the fourth time")
+def test_it_refuses_an_anchor_that_is_not_a_certificate(monkeypatch):
+    from fastapi import HTTPException
+    from backend import cert_health, tls_manager
+    monkeypatch.setattr(tls_manager, "trust_bundle_bytes", lambda: b'{"detail":"nope"}')
+    monkeypatch.setattr(cert_health, "report", lambda cfg=None: {"problems": []})
+    import backend.remote_routes as rr
+    from backend.models.remote_models import RepairTrustRequest
+    with pytest.raises(HTTPException) as e:
+        rr.repair_trust(RepairTrustRequest(password="pw"))
+    assert e.value.status_code == 500 and "not a PEM" in e.value.detail
+
+
+def test_it_says_so_when_there_are_no_agents(monkeypatch):
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as e:
+        _call_repair(monkeypatch, [], roster=[])
+    assert e.value.status_code == 400 and "no enrolled agents" in e.value.detail
+
+
+def test_a_revoked_agent_is_left_alone(monkeypatch):
+    """A host deliberately let go must not be SSHed into by a fleet-wide button."""
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as e:
+        _call_repair(monkeypatch, [], roster=[
+            {"host_id": "h1", "hostname": "gone", "ip": "10.0.0.9", "revoked": 1}])
+    assert e.value.status_code == 400, "a revoked agent was treated as repairable"
 
 
 # --------------------------------------------------------- what runs on a host

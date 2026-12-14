@@ -12,6 +12,12 @@ export default function Settings({ initialTab, sso }) {
   // ALSO reachable without leaving SLOP (Administration → Apps hosts it).
   const TABS = [
     ...(sso ? [] : [["admins", "Administrators"], ["me", "My Account"]]),
+    // NOT behind the sso check. Administrators and My Account are hidden under
+    // SLOP SSO because there is one account store and it is SLOP's. A service
+    // account is not a person's login -- it is a machine credential for THIS
+    // Controller's API, which SLOP does not manage and cannot revoke. Hiding it
+    // under SSO would leave the one thing SSO does not cover unreachable.
+    ["service", "Service Accounts"],
     ["policy", "Password Policy"], ["controller", "Controller"],
     ["enrollacl", "Enrollment Access"], ["tls", "TLS / Certificates"],
     ["license", "License"], ["audit", "Audit Log"],
@@ -37,6 +43,7 @@ export default function Settings({ initialTab, sso }) {
       )}
       {tab === "admins" && <Admins />}
       {tab === "me" && <MyAccount />}
+      {tab === "service" && <ServiceAccounts />}
       {tab === "policy" && <PasswordPolicy />}
       {tab === "controller" && (
         <>
@@ -70,7 +77,18 @@ function InfoRow({ label, value }) {
 }
 function fmtDate(v) {
   if (v === null || v === undefined || v === "") return "—";
-  const d = new Date(v);
+  // A BARE NUMBER FROM THIS API IS EPOCH SECONDS. The controller stores times as
+  // time.time(), and new Date(n) reads a number as MILLISECONDS -- so every such
+  // timestamp rendered as a date in January 1970. The Audit Log tab has been
+  // showing 1/21/1970 for its whole life because of this; it was found while
+  // rendering the service-account list, which shares this helper.
+  //
+  // 1e11 is the cut: as milliseconds that is 1973, and no real timestamp in
+  // milliseconds is below it, so anything smaller is seconds. ISO strings are
+  // left alone and go straight to Date, which is what the TLS fields pass.
+  const n = typeof v === "number" ? v
+    : (typeof v === "string" && /^\d+(\.\d+)?$/.test(v) ? Number(v) : null);
+  const d = new Date(n !== null && n < 1e11 ? n * 1000 : v);
   return isNaN(d.getTime()) ? String(v) : d.toLocaleString();
 }
 // Pull CN=… out of an RFC4514 subject/issuer string for a friendlier field.
@@ -201,6 +219,146 @@ function Admins() {
 // Shared dialog for creating an administrator and resetting one's password.
 // Both flows offer a one-click strong-password generator with show/copy, so an
 // "initial password" is always easy to produce and hand off.
+// NAMED, REVOCABLE API IDENTITIES.
+//
+// Before this the Controller had one API credential: the machine key generated
+// into /opt/sysible/api_key.txt on first run. It authenticates everything, and it
+// has no name, no owner and no individual revocation -- so the activity log could
+// only ever say "an API key", and taking one integration's access away meant
+// rotating the credential for every integration at once.
+//
+// The key is shown ONCE, here, and never again: only its hash is stored and no
+// endpoint can read it back. That is deliberate and it has to be said on screen,
+// because the alternative -- a key someone can go and look up later -- is a
+// credential that every admin session can hand over.
+function ServiceAccounts() {
+  const [list, setList] = useState([]);
+  const [err, setErr] = useErr(); const [msg, setMsg] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState(""); const [desc, setDesc] = useState("");
+  const [fresh, setFresh] = useState(null);   // { name, key } — shown once
+
+  const load = () => api.serviceAccounts().then((d) => setList(d.accounts || [])).catch((e) => setErr(e.message));
+  useEffect(() => { load(); }, []);
+
+  async function create() {
+    setErr(""); setMsg("");
+    try {
+      const d = await api.createServiceAccount(name.trim(), desc.trim());
+      setFresh({ name: d.account.name, key: d.key });
+      setAdding(false); setName(""); setDesc(""); load();
+    } catch (e) { setErr(e.message); }
+  }
+
+  async function toggle(a) {
+    setErr(""); setMsg("");
+    try {
+      await api.setServiceAccountDisabled(a.id, !a.disabled);
+      setMsg(`${a.name} ${a.disabled ? "enabled" : "disabled"}.`
+        + (a.disabled ? "" : " It stops working on its next request."));
+      load();
+    } catch (e) { setErr(e.message); }
+  }
+
+  async function remove(a) {
+    if (!window.confirm(`Delete service account "${a.name}"? Anything using its key `
+      + `stops working immediately. This cannot be undone.`)) return;
+    setErr(""); setMsg("");
+    try { await api.deleteServiceAccount(a.id); setMsg(`Deleted ${a.name}.`); load(); }
+    catch (e) { setErr(e.message); }
+  }
+
+  return (
+    <div>
+      <div className="spread" style={{ marginBottom: 12 }}>
+        <strong>Service Accounts</strong>
+        <button className="btn sm" onClick={() => { setMsg(""); setErr(""); setFresh(null); setAdding(true); }}>
+          + Add Service Account
+        </button>
+      </div>
+      <div className="faint" style={{ marginBottom: 12, fontSize: 12.5 }}>
+        Named API credentials for automation — CI, scripts, another system calling
+        this Controller. Each one is revocable on its own and appears under its own
+        name in Activity, instead of every automated action reading as
+        &ldquo;an API key&rdquo;. They carry API access, not the superuser role.
+      </div>
+
+      {fresh && (
+        <div className="card" style={{ marginBottom: 12, borderColor: "var(--ok)" }}>
+          <strong>{fresh.name} created</strong>
+          <div className="faint" style={{ fontSize: 12.5, margin: "6px 0 8px" }}>
+            This is the only time this key is shown. It is stored hashed and cannot be
+            retrieved — copy it now, or delete the account and make another.
+          </div>
+          <div className="row" style={{ gap: 8, alignItems: "center" }}>
+            <code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{fresh.key}</code>
+            <CopyButton text={fresh.key} />
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <button className="btn sm" onClick={() => setFresh(null)}>I have copied it</button>
+          </div>
+        </div>
+      )}
+
+      {adding && (
+        <div className="card" style={{ marginBottom: 12, maxWidth: 460 }}>
+          <h3 style={{ marginTop: 0 }}>New service account</h3>
+          <label>Name
+            <input value={name} onChange={(e) => setName(e.target.value)}
+                   placeholder="ci-runner" autoFocus />
+          </label>
+          <label>What uses it (optional)
+            <input value={desc} onChange={(e) => setDesc(e.target.value)}
+                   placeholder="GitHub Actions — nightly patch workflow" />
+          </label>
+          <div className="row" style={{ gap: 8, marginTop: 10 }}>
+            <button className="btn primary sm" disabled={!name.trim()} onClick={create}>Create</button>
+            <button className="btn sm" onClick={() => setAdding(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      <div className="card" style={{ padding: 0, overflowX: "auto" }}>
+        <table>
+          <thead><tr>
+            <th>Name</th><th>Key</th><th>Last used</th><th>Created</th>
+            <th style={{ textAlign: "right" }}>Actions</th>
+          </tr></thead>
+          <tbody>
+            {list.length === 0 && (
+              <tr><td colSpan={5} className="faint">
+                No service accounts. Automation is using the machine API key, which
+                cannot be revoked on its own.
+              </td></tr>
+            )}
+            {list.map((a) => (
+              <tr key={a.id} style={{ opacity: a.disabled ? 0.55 : 1 }}>
+                <td>
+                  <div>{a.name}{a.disabled && <span className="faint"> — disabled</span>}</div>
+                  {a.description && <div className="faint" style={{ fontSize: 12 }}>{a.description}</div>}
+                </td>
+                {/* The prefix is not secret and cannot authenticate; it is how a key
+                    found in someone's CI config is matched to the account to revoke. */}
+                <td><code style={{ fontSize: 12 }}>{a.key_prefix}…</code></td>
+                <td className="faint">{a.last_used ? fmtDate(a.last_used) : "never"}</td>
+                <td className="faint">{fmtDate(a.created)}</td>
+                <td style={{ textAlign: "right" }}>
+                  <button className="btn sm" onClick={() => toggle(a)}>{a.disabled ? "Enable" : "Disable"}</button>
+                  {" "}
+                  <button className="btn sm danger" onClick={() => remove(a)}>Delete</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {err && <div className="err" style={{ marginTop: 10 }}>{err}</div>}
+      {msg && <div className="ok" style={{ marginTop: 10 }}>{msg}</div>}
+    </div>
+  );
+}
+
+
 function AdminModal({ mode, username: fixedUser, onClose, onDone }) {
   const isAdd = mode === "add";
   const [username, setUsername] = useState(fixedUser || "");

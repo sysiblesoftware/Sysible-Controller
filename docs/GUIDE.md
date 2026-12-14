@@ -50,7 +50,11 @@ is a button.
 | **Webserver Portal** | `8090` | *Optional, off by default.* A self-service page for **host operators** (not admins) to fetch the agent bundle or exchange files — no shell/admin access needed. |
 
 The datastore is **SQLite** (CE) in the data directory / volume. All three are
-HTTPS with a self-signed cert generated at first start; agents pin that cert.
+HTTPS with a certificate issued at first start by the controller's own **local CA**.
+Agents pin the **CA**, not the server certificate — so reissuing the server
+certificate (new address, expiry) does not require re-pinning them. An install
+created before the CA still pins the server certificate itself; `sysiblectl certs`
+says which, and `certs --fix` migrates it once.
 
 ---
 

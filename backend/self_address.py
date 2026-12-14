@@ -223,10 +223,13 @@ def heal(db, tls, config: dict, candidate: str) -> dict:
     old = config.get("ip") or ""
     note = ""
     try:
-        if tls is not None and tls.current_is_self_signed():
+        if tls is not None and tls.current_is_ours_to_reissue():
             hostnames = [h for h in ("localhost",) if h]
-            tls.regenerate_self_signed(hostnames=hostnames, ips=[candidate])
-            note = "self-signed certificate reissued for " + candidate
+            tls.reissue_server_cert(hostnames=hostnames, ips=[candidate])
+            # Not "self-signed" any more: it is signed by this controller's local
+            # CA, and the fleet's pins survive it. Saying self-signed here would
+            # tell the operator to go and re-pin four hosts for nothing.
+            note = "certificate reissued for " + candidate
         elif tls is not None:
             # An operator-installed certificate is never silently replaced — we
             # cannot mint one they would trust. Heal the address and say plainly

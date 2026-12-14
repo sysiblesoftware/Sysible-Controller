@@ -3,10 +3,8 @@
 Keyed on what you saw, because that is what you have when something goes wrong.
 Every entry is a fault that happened on a real fleet.
 
-See also: [GUIDE.md](GUIDE.md) · [BACKUP_RESTORE.md](BACKUP_RESTORE.md)
-
-Behind SLOP, the platform-wide guide in the Sysible Linux Operations
-Platform repository covers the gateway, updates, SSO and Flashback.
+See also: [GUIDE.md](GUIDE.md) · [BACKUP_RESTORE.md](BACKUP_RESTORE.md) ·
+[platform-wide troubleshooting](https://github.com/sysiblesoftware/sysible-linux-operations-platform/blob/main/docs/TROUBLESHOOTING.md)
 
 ---
 

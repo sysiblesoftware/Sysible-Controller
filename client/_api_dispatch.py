@@ -658,13 +658,26 @@ def cmd_update_status(refresh: bool = False) -> str:
         "mgr=unknown; total=0; sec=0; rr=0\n"
         "if command -v dnf >/dev/null 2>&1; then mgr=dnf; "
         "total=$(dnf -q check-update 2>/dev/null | awk 'NF>=3 && $1!~/^(Obsoleting|Last|Security|Loaded|Dependencies)/{c++} END{print c+0}'); "
+        # ONLY IF THERE IS SOMETHING TO BE SECURE ABOUT. A security update is a
+        # pending update, so `--security check-update` can only ever return a
+        # SUBSET of what the line above counted -- and on a host with nothing
+        # pending the subset is empty without asking. This was a second full dnf
+        # run, loading and resolving every repo again, on every host, every
+        # sweep. An up-to-date fleet is the steady state, so for most of the
+        # fleet most of the time it was the whole cost of the probe, twice, to
+        # learn a zero that arithmetic already gives.
+        "if [ \"${total:-0}\" -gt 0 ] 2>/dev/null; then "
         "sec=$(dnf -q --security check-update 2>/dev/null | awk 'NF>=3 && $1!~/^(Obsoleting|Last|Security|Loaded|Dependencies)/{c++} END{print c+0}'); "
+        "else sec=0; fi; "
         # yum-only hosts (RHEL7 / CentOS7 / Amazon Linux 2 / Oracle Linux 7) have
         # no dnf; without this branch they fell through to mgr=unknown/total=0 and
         # reported "up to date" while sitting on pending (security) updates.
         "elif command -v yum >/dev/null 2>&1; then mgr=yum; "
         "total=$(yum -q check-update 2>/dev/null | awk 'NF>=3 && $1!~/^(Obsoleting|Last|Security|Loaded|Dependencies)/{c++} END{print c+0}'); "
+        # Same subset argument as dnf above.
+        "if [ \"${total:-0}\" -gt 0 ] 2>/dev/null; then "
         "sec=$(yum -q --security check-update 2>/dev/null | awk 'NF>=3 && $1!~/^(Obsoleting|Last|Security|Loaded|Dependencies)/{c++} END{print c+0}'); "
+        "else sec=0; fi; "
         # --no-refresh, on BOTH paths. This is documented as the fast, read-only
         # branch, but zypper refreshes a stale repo on its own before answering
         # a query -- so the "use what is already downloaded" path went to the

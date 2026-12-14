@@ -1971,20 +1971,33 @@ def _updates_sweep(live: bool = False):
     return hosts, now
 
 
-def _kick_updates_refresh():
-    """Refresh the patch cache behind a reply that was served stale."""
+def _updates_scan_running() -> bool:
+    """True while a sweep is in flight, so a reply can say 'still counting'
+    instead of letting an aged number look like the final answer."""
+    with _UPDATES_REFRESH_GATE:
+        return bool(_UPDATES_REFRESHING["on"])
+
+
+def _kick_updates_refresh(live: bool = False) -> bool:
+    """Refresh the patch cache behind a reply. True if this call started it.
+
+    `live` carries the operator's choice through: a rescan asked to refresh repo
+    metadata must do that in the background too, or "Refresh metadata & rescan"
+    would quietly run the cheap scan instead.
+    """
     if not _claim_updates_refresh():
-        return
+        return False
 
     def work():
         try:
             with _UPDATES_LOCK:
-                _updates_sweep()
+                _updates_sweep(live=live)
         except Exception:
             pass          # next tick tries again; the stale answer still stands
         finally:
             _UPDATES_REFRESHING["on"] = False
     threading.Thread(target=work, name="sysible-updates-refresh", daemon=True).start()
+    return True
 
 
 # Started HERE, not beside the other loops: the first thing this thread does is
@@ -2130,7 +2143,8 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
 
     if _fresh():
         return {"hosts": _with_live_facts(_UPDATES_CACHE["hosts"]),
-                "cached": True, "stale": False, "ts": _UPDATES_CACHE["ts"]}
+                "cached": True, "stale": False, "scanning": _updates_scan_running(),
+                "ts": _UPDATES_CACHE["ts"]}
 
     # STALE-WHILE-REVALIDATE. Whoever opened the console used to run the sweep
     # themselves: the request fanned out to every agent and blocked, up to the
@@ -2145,6 +2159,26 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
     # Only when the cache does not cover the fleet does this block: a sweep
     # missing a newly enrolled host is the bug `_cache_covers` exists to catch,
     # and a host silently absent from a patch rollup is worse than a wait.
+    # AND NEITHER DOES AN EXPLICIT RESCAN. Page load has been served
+    # stale-while-revalidate since "when I open controller it's still scanning
+    # the hosts" -- but pressing Rescan skipped this path entirely and ran the
+    # sweep on the request, so the button sat spinning for up to the per-host
+    # timeout: 90 seconds, or 180 with a metadata refresh. Reported as "these
+    # metadata scans are taking way too long", and the waiting was most of it.
+    #
+    # A rescan now starts the sweep and hands back what is already known, marked
+    # stale and scanning; the console polls and the rows settle as they land.
+    # The numbers are not fresher for having been waited on.
+    #
+    # Only with something to show: the first scan of a new installation has no
+    # cache at all, and an empty table with no explanation is worse than a wait,
+    # so that one case still blocks below.
+    if (refresh or live) and _UPDATES_CACHE["hosts"] is not None:
+        aged, aged_ts = _UPDATES_CACHE["hosts"], _UPDATES_CACHE["ts"]
+        _kick_updates_refresh(live=bool(live))
+        return {"hosts": _with_live_facts(aged), "cached": True,
+                "stale": True, "scanning": True, "ts": aged_ts}
+
     if (not refresh and not live) and _UPDATES_CACHE["hosts"] is not None \
             and _cache_covers(_UPDATES_CACHE, _fleet_ids):
         # Snapshot BEFORE kicking the refresh: the refresher writes to the same
@@ -2153,12 +2187,13 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
         aged, aged_ts = _UPDATES_CACHE["hosts"], _UPDATES_CACHE["ts"]
         _kick_updates_refresh()
         return {"hosts": _with_live_facts(aged),
-                "cached": True, "stale": True, "ts": aged_ts}
+                "cached": True, "stale": True, "scanning": True, "ts": aged_ts}
 
     with _UPDATES_LOCK:
         if _fresh():
             return {"hosts": _with_live_facts(_UPDATES_CACHE["hosts"]),
-                    "cached": True, "stale": False, "ts": _UPDATES_CACHE["ts"]}
+                    "cached": True, "stale": False,
+                    "scanning": _updates_scan_running(), "ts": _UPDATES_CACHE["ts"]}
         try:
             hosts, now = _updates_sweep(live=bool(live))
         except Exception as e:
@@ -2166,7 +2201,7 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
         # Same path for a fresh scan: judged moments ago, so this is a no-op --
         # but one code path means the two can never drift into disagreeing.
         return {"hosts": _with_live_facts(hosts), "cached": False,
-                "stale": False, "ts": now}
+                "stale": False, "scanning": False, "ts": now}
 
 
 # ----------------------------------------------------------------------

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { api } from "../api.js";
 import { hasUpdates, hostsWithUpdates, isUnknown } from "../updates.js";
 import HostResults from "../components/HostResults.jsx";
@@ -202,14 +202,48 @@ export default function Updates({ role }) {
   const [okMsg, setOkMsg] = useState("");
 
   const [liveLoading, setLiveLoading] = useState(false);
-  const load = useCallback((refresh = 0, live = 0) => {
-    (live ? setLiveLoading : setLoading)(true); setErr("");
-    api.fleetUpdates(refresh, live)
-      .then((d) => setData({ hosts: d.hosts || [], ts: (d.ts ? d.ts * 1000 : Date.now()) }))
-      .catch((e) => setErr(e.message))
-      .finally(() => { setLoading(false); setLiveLoading(false); });
+  // A rescan no longer blocks the request: the server starts the sweep and
+  // returns what it already has, marked `scanning`. So the spinner stays up and
+  // we POLL until the sweep lands, instead of holding one request open for the
+  // per-host timeout -- 90 seconds, or 180 with a metadata refresh -- and
+  // calling that "scanning".
+  const scanPollRef = useRef(null);
+  const stopScanPoll = useCallback(() => {
+    if (scanPollRef.current) { clearTimeout(scanPollRef.current); scanPollRef.current = null; }
   }, []);
+  const load = useCallback((refresh = 0, live = 0) => {
+    // Whatever poll is pending belongs to the LAST load. `load` is called from
+    // four places -- mount, Rescan, a finished reboot and a finished install --
+    // and leaving the old chain running would double the request rate and
+    // orphan its timeout, since `settle` overwrites the one ref that cancels it.
+    stopScanPoll();
+    (live ? setLiveLoading : setLoading)(true); setErr("");
+    const settle = (d) => {
+      setData({ hosts: d.hosts || [], ts: (d.ts ? d.ts * 1000 : Date.now()) });
+      if (d.scanning) {
+        // Still counting. Keep the spinner and ask again shortly; each reply
+        // carries the rows that have landed so far, so the table fills in.
+        scanPollRef.current = setTimeout(() => {
+          api.fleetUpdates(0, 0).then(settle).catch((e) => {
+            setErr(e.message); setLoading(false); setLiveLoading(false);
+          });
+        }, 2000);
+        return;
+      }
+      stopScanPoll();
+      setLoading(false); setLiveLoading(false);
+    };
+    api.fleetUpdates(refresh, live)
+      .then(settle)
+      .catch((e) => {
+        setErr(e.message); stopScanPoll();
+        setLoading(false); setLiveLoading(false);
+      });
+  }, [stopScanPoll]);
   useEffect(() => { load(0); }, [load]);
+  // A poll that outlives the view would set state on an unmounted component and
+  // keep asking the server about a screen nobody is looking at.
+  useEffect(() => stopScanPoll, [stopScanPoll]);
 
   const hosts = data.hosts;
   const summary = useMemo(() => {

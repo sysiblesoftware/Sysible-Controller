@@ -2869,6 +2869,40 @@ def download_docs(which: str = "full", user: str = Depends(require_login)):
     later). See /api/docs/view to read it in the browser."""
     return _doc_response(which, inline=False)
 
+# The documents link EACH OTHER by filename: the Quickstart ends with a link to
+# "Sysible_Controller_Documentation.html". Saved to disk side by side -- which is
+# what the offline manual exists for -- that resolves. Served from /api/docs/view
+# it resolves to /api/docs/Sysible_Controller_Documentation.html, and the SPA
+# catch-all answers anything under api/ with a hard 404, so the link worked in
+# exactly one of the two ways these documents are meant to be read.
+#
+# Rewriting the links would fix the console and break the saved copy, which is
+# the case the offline manual exists for. Answering to the same names fixes both,
+# and the documents stay portable files rather than something only this server
+# can render.
+#
+# MUST be registered after /api/docs/view and /api/docs/download: Starlette
+# matches in registration order, so declaring {filename} first would swallow
+# both of them. The names are an allowlist taken from _DOC_FILES, so the path
+# parameter cannot be walked out of the repository.
+_DOC_BY_FILENAME = {served: disk for served, disk in _DOC_FILES.values()}
+
+
+@app.get("/api/docs/{filename}")
+def docs_by_filename(filename: str, user: str = Depends(require_login)):
+    """Serve a bundled document under its own filename, so a link from one
+    document to another resolves the same way served as it does saved."""
+    disk_name = _DOC_BY_FILENAME.get(filename)
+    if not disk_name:
+        raise HTTPException(status_code=404, detail="Unknown documentation file.")
+    path = _REPO_ROOT / disk_name
+    if not path.exists():
+        raise HTTPException(status_code=404,
+                            detail="Documentation file is not bundled with this install.")
+    return FileResponse(str(path), media_type="text/html", filename=filename,
+                        content_disposition_type="inline")
+
+
 
 # ----------------------------------------------------------------------
 # Sysible Connect — fleet actions, check-in, SSH enrollment, host admin

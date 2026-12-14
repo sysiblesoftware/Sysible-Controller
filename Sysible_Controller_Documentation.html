@@ -31,7 +31,7 @@ ol li,ul li{margin:4px 0;}
 .shot figcaption{color:var(--dim);font-size:13px;margin-top:6px;}
 footer{max-width:900px;margin:0 auto 40px;text-align:center;color:var(--dim);font-size:12px;padding:10px;}
 =======
-.cover-mark{display:block;margin:0 auto 18px;} .foot-mark{display:block;margin:0 auto 8px;}</style></head><body><div class="cover"><span class="cover-mark"><svg viewBox="-24 -26 48 52" width="96" height="104" role="img" aria-label="Sysible"><defs><linearGradient id="sgCover" x1="-17" y1="-20" x2="17" y2="20" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#63c869"/><stop offset="1" stop-color="#5580ee"/></linearGradient></defs><path d="M0,-20 L17,-10 L17,10 L0,20 L-17,10 L-17,-10 Z" fill="none" stroke="url(#sgCover)" stroke-width="2.5" stroke-linejoin="round"/><path d="M-6.5,-7.5 L1.2,0 L-6.5,7.5" fill="none" stroke="#7aa2ff" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/><rect x="3.2" y="3.6" width="5.6" height="5.6" rx="1" fill="#63c869"/></svg></span><h1>Sysible Controller</h1><div class="sub">Administrator &amp; User Guide</div><div class="meta">Version 3.0.0 · 2026-07-02 · Web console edition</div></div><div class="page"><h2>Contents</h2><div class="toc"><a href="#overview">1. Overview</a><a href="#requirements">2. Requirements</a><a href="#install">3. Installation</a><a href="#first-login">4. First login &amp; accounts</a><a href="#roles">5. Roles &amp; identity</a><a href="#sudo">6. Sudo modes</a><a href="#dashboard">7. Dashboard</a><a href="#updates">8. Update Hosts (patching)</a><a href="#schedules">9. Scheduled jobs</a><a href="#alerts">10. Alerting</a><a href="#enroll">11. Host enrollment</a><a href="#tools">12. System Administration Tools</a><a href="#qsa">13. Quick System Actions</a><a href="#connect">14. Sysible Connect</a><a href="#activity">15. Activity &amp; logs</a><a href="#settings">16. Settings</a><a href="#portal">17. Webserver Portal</a><a href="#cli">18. CLI reference</a><a href="#security">19. Security model</a><a href="#containers">20. Running in a container</a></div></div><div class="page">
+.cover-mark{display:block;margin:0 auto 18px;} .foot-mark{display:block;margin:0 auto 8px;}</style></head><body><div class="cover"><span class="cover-mark"><svg viewBox="-24 -26 48 52" width="96" height="104" role="img" aria-label="Sysible"><defs><linearGradient id="sgCover" x1="-17" y1="-20" x2="17" y2="20" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#63c869"/><stop offset="1" stop-color="#5580ee"/></linearGradient></defs><path d="M0,-20 L17,-10 L17,10 L0,20 L-17,10 L-17,-10 Z" fill="none" stroke="url(#sgCover)" stroke-width="2.5" stroke-linejoin="round"/><path d="M-6.5,-7.5 L1.2,0 L-6.5,7.5" fill="none" stroke="#7aa2ff" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/><rect x="3.2" y="3.6" width="5.6" height="5.6" rx="1" fill="#63c869"/></svg></span><h1>Sysible Controller</h1><div class="sub">Administrator &amp; User Guide</div><div class="meta">Version 3.0.0 · 2026-07-02 · Web console edition</div></div><div class="page"><h2>Contents</h2><div class="toc"><a href="#overview">1. Overview</a><a href="#requirements">2. Requirements</a><a href="#install">3. Installation</a><a href="#first-login">4. First login &amp; accounts</a><a href="#roles">5. Roles &amp; identity</a><a href="#sudo">6. Sudo modes</a><a href="#dashboard">7. Dashboard</a><a href="#updates">8. Update Hosts (patching)</a><a href="#schedules">9. Scheduled jobs</a><a href="#alerts">10. Alerting</a><a href="#enroll">11. Host enrollment</a><a href="#tools">12. System Administration Tools</a><a href="#qsa">13. Quick System Actions</a><a href="#connect">14. Sysible Connect</a><a href="#activity">15. Activity &amp; logs</a><a href="#settings">16. Settings</a><a href="#portal">17. Webserver Portal</a><a href="#cli">18. CLI reference</a><a href="#security">19. Security model</a><a href="#containers">20. Running in a container</a><a href="#troubleshooting">21. Troubleshooting</a></div></div><div class="page">
 <h2 id="overview">1. Overview</h2>
 <p><b>Sysible Controller</b> is a self-hosted, point-and-click way to manage a fleet of Linux hosts.
 It is two pieces: a <b>FastAPI backend</b> (the <code>sysible-backend</code> service, HTTPS on port 9000,
@@ -216,4 +216,101 @@ docker compose logs -f      # first run prints the seeded admin password once</c
 <li><b>Enterprise / PostgreSQL</b> &mdash; point the backend at your database with <code>SYSIBLE_DB_URL</code> and it will not use the on-volume SQLite file.</li>
 </ul>
 =======
+
+<!-- BEGIN troubleshooting: generated from docs/TROUBLESHOOTING.md -->
+<style>#troubleshooting h4{color:var(--navy);margin:20px 0 4px;font-size:15.5px;}#troubleshooting .sym{border-left:3px solid var(--hair);padding-left:10px;}</style>
+<h2 id="troubleshooting">21. Troubleshooting</h2>
+<p>Keyed on what you saw, because that is what you have when something goes wrong. Every entry is a fault that happened on a real fleet.</p>
+<p>Behind SLOP, the platform-wide guide in the Sysible Linux Operations Platform repository covers the gateway, updates, SSO and Flashback.</p>
+<h3>Triage</h3>
+<pre><code>sysiblectl status controller     # container + console probe
+sysiblectl certs                 # run this FIRST when hosts enrol and never register
+sysiblectl logs controller 400
+journalctl -u sysible-agent -n 200    # on the managed host, not the Controller</code></pre>
+<p><code>sysiblectl certs</code> is the first command for anything involving agents, because a certificate the agents do not trust produces symptoms that look like twenty different problems.</p>
+<h3>Agents and enrollment</h3>
+<h4 class="sym" id="ts-a-host-enrols-and-never-registers">A host enrols and never registers</h4>
+<p>Almost always the certificate. The Controller serves a cert that must cover <b>every address the platform publishes</b>, including the compose service alias the stack dials internally — not just the address you typed.</p>
+<pre><code>sysiblectl certs            # audits the wire, not just the files on disk
+sysiblectl certs --fix      # reissue and re-pin all three copies</code></pre>
+<p><code>--fix</code> re-pins the new agent bundle, SLEP, and this host's own agent, and then proves the new certificate is actually on the wire — a reissue that did not reach the listener is the failure mode this exists to catch.</p>
+<h4 class="sym" id="ts-the-audit-says-my-pin-is-broken-and-it-is-not">"The audit says my pin is broken and it is not"</h4>
+<p>A pin that <b>is the CA</b> is correct. An older audit called that broken, forever, because it compared the pinned bytes with the served leaf. If the audit is current and still complains, read which of the three pinned copies it names.</p>
+<h4 class="sym" id="ts-rotating-the-certificate-used-to-break-every-agent-at-onc">Rotating the certificate used to break every agent at once</h4>
+<p>It does not any more: the Controller has a local CA, so a leaf rotation does not strand agents that pinned the previous leaf. If you are on an older build and all agents dropped at once after a reissue, that is this, and <code>certs --fix</code> is the repair.</p>
+<h4 class="sym" id="ts-the-agent-loops-on-a-traceback-or-restarts-forever">The agent loops on a traceback, or restarts forever</h4>
+<p>An agent nobody can fix by restarting must stop rather than restart forever. An agent that cannot connect says so <b>once</b>. If you see a restart loop:</p>
+<pre><code>journalctl -u sysible-agent -n 200</code></pre>
+<p>An <b>enrollment the Controller refuses</b> is not retried forever either — if the agent gave up, the message says why it was refused, and retrying the same credentials will not change it.</p>
+<h4 class="sym" id="ts-the-agent-s-output-is-not-in-journalctl">The agent's output is not in <code>journalctl</code></h4>
+<p>It is now. On older builds the agent's output did not reach the unit's journal at all, so <code>journalctl -u sysible-agent</code> looked healthy while the agent was failing. If the journal is empty but the agent is clearly misbehaving, you are on such a build.</p>
+<h4 class="sym" id="ts-an-unreachable-controller-with-no-reason">"An unreachable controller" with no reason</h4>
+<p>An unreachable Controller must say <b>why</b>, once. The reason distinguishes DNS, TLS and refused-connection, which need three different things done about them.</p>
+<h4 class="sym" id="ts-a-name-the-rest-of-the-machine-resolves-that-the-controll">A name the rest of the machine resolves, that the Controller does not</h4>
+<p>The Controller runs in a container and does not share the host's resolver. <code>/etc/resolv.conf</code> on a systemd-resolved host points at a stub on <code>127.0.0.53</code>, which inside the container is the container. The Controller reads <code>/run/systemd/resolve/resolv.conf</code> — the real upstreams — for exactly this reason. A name only the host resolves is this.</p>
+<p>You can also give the Controller names it cannot resolve, rather than fighting DNS.</p>
+<h3>Firewall</h3>
+<h4 class="sym" id="ts-i-have-turned-on-the-firewall-multiple-times-but-it-s-sti">"I have turned on the firewall multiple times but it's still off"</h4>
+<p>Reported in those words. Two separate faults produced it:</p>
+<ul>
+<li><b>A firewall that failed to start was reported as "no firewall"</b> — so the Enable button appeared to do nothing, when in fact the service had tried and failed. The error is now reported instead of the absence.</li>
+<li><b>A host carrying both firewalld and ufw.</b> They must not both be enabled on one host. If both are installed, enabling one can leave the other reporting.</li>
+</ul>
+<pre><code>systemctl status firewalld ufw     # on the managed host</code></pre>
+<h4 class="sym" id="ts-hosts-shown-in-red-as-enabled-but-that-were-up-the-whole-">Hosts shown in red as "enabled but …" that were up the whole time</h4>
+<p>A reporting fault, not a firewall fault. Check the host directly before changing anything.</p>
+<h4 class="sym" id="ts-a-firewall-rule-changed-the-tool-s-configuration">A firewall rule changed the tool's configuration</h4>
+<p>A rule spec may describe a rule. It may not reconfigure the tool. If a spec appears to have changed the backend's own settings, that is out of contract.</p>
+<h3>Patching and Fleet Query</h3>
+<h4 class="sym" id="ts-fleet-query-says-a-package-is-absent-on-arch-whatever-is-">Fleet Query says a package is absent on Arch whatever is installed</h4>
+<p>Arch hosts answered <code>—</code> because the query knew <code>dpkg</code>, <code>rpm</code> and <code>zypper</code> and not <code>pacman</code>. Fixed; if you still see it, the host's Controller is older than the fix.</p>
+<h4 class="sym" id="ts-a-fleet-query-answered-for-a-host-it-could-not-ask">A Fleet Query answered for a host it could not ask</h4>
+<p>A host nobody could scan must never be counted as a host with nothing to install. A query that could not reach a host now says so rather than folding it into the negative answer — which read as "6 of 9 match" when the real answer was "6 of 7 match and 2 were unreachable".</p>
+<h4 class="sym" id="ts-select-all-with-updates-skipped-suse-hosts-that-had-secur">"Select all with updates" skipped SUSE hosts that had security patches</h4>
+<p>zypper's informational exit codes are not failures. An older build read them as such and dropped those hosts from the selection.</p>
+<h4 class="sym" id="ts-the-patch-screen-and-the-dashboard-disagree">The patch screen and the dashboard disagree</h4>
+<p>They must not. If they do, one of them is reading a cached sweep that describes a different fleet than the one you are looking at.</p>
+<h4 class="sym" id="ts-a-nightly-patch-run-reached-14-of-16-hosts-and-reported-f">A nightly patch run reached 14 of 16 hosts and reported failure</h4>
+<p>That is not a failed run. Partial reach is reported as partial reach.</p>
+<h3>Services, processes and the console</h3>
+<h4 class="sym" id="ts-the-service-picker-is-empty">The service picker is empty</h4>
+<p>An empty service picker must mean "no services", not "I never asked". The command that lists services now guards on <code>command -v systemctl</code> properly — the old pipeline's <code>|| echo</code> never fired, because the exit status belonged to <code>sort</code>, not to <code>systemctl</code>.</p>
+<p>If a host genuinely has no systemd, the picker says that rather than showing an empty list.</p>
+<h4 class="sym" id="ts-a-port-that-was-never-published-looks-like-a-dead-app">A port that was never published looks like a dead app</h4>
+<p>Check whether the port is published at all before treating a non-answer as a crashed service.</p>
+<h4 class="sym" id="ts-output-on-screen-cannot-be-copied">Output on screen cannot be copied</h4>
+<p>Any output the Controller puts on screen has to be copyable; every log and output pane has a copy button.</p>
+<h4 class="sym" id="ts-the-console-does-not-scroll-on-a-short-screen">The console does not scroll on a short screen</h4>
+<p>Fixed — the console scrolls as one window.</p>
+<h3>Virtual machines</h3>
+<h4 class="sym" id="ts-a-vm-powers-up-and-down-but-will-not-come-back">A VM powers up and down but will not come back</h4>
+<p>The VM panel could do the first two and not the third. Fixed.</p>
+<h4 class="sym" id="ts-could-not-open-ubuntu-base-qcow2-permission-denied">"Could not open ubuntu-base.qcow2: Permission denied"</h4>
+<p>Disk permissions on the image. See the SLEP guide's hypervisor section — SLEP owns provisioning.</p>
+<h4 class="sym" id="ts-a-destroyed-vm-is-still-listed">A destroyed VM is still listed</h4>
+<p>Destroyed VMs are disenrolled from the Controller now. A stale entry from before that change can be removed by hand.</p>
+<h4 class="sym" id="ts-virsh-autostart-failed-but-reported-set-to-start-on-boot"><code>virsh autostart</code> failed but reported "set to start on boot"</h4>
+<p>A failed <code>virsh</code> call must not report success, and a failed listing is not an empty hypervisor. Both fixed; both look like "it worked and then did not".</p>
+<h3>Backup</h3>
+<h4 class="sym" id="ts-sysiblectl-product-backup-skipped-a-store"><code>sysiblectl &lt;product&gt; backup</code> skipped a store</h4>
+<p>A product can own more than one volume. Verify the archive rather than the exit code:</p>
+<pre><code>tar tzf &lt;file&gt; | head -40
+ls -l &lt;file&gt;          # and check it is not world-readable</code></pre>
+<h4 class="sym" id="ts-config-backup-named-the-wrong-fault">Config backup named the wrong fault</h4>
+<p>A backup that failed for one reason reported another. If the message does not match what you find, check the volume permissions and free space directly.</p>
+<h3>Identity</h3>
+<h4 class="sym" id="ts-slop-sso-dead-ends-on-a-name-the-controller-already-knows">SLOP SSO dead-ends on a name the Controller already knows</h4>
+<p>It should not — an SSO identity that matches an existing local account is reconciled rather than refused.</p>
+<h4 class="sym" id="ts-api-whoami-does-not-match-what-you-can-do"><code>/api/whoami</code> does not match what you can do</h4>
+<p><code>/api/whoami</code> reports the identity the guards actually enforce. If it disagrees with the console, trust <code>whoami</code>.</p>
+<h4 class="sym" id="ts-a-managed-host-refusing-an-ssh-password-ended-the-console">A managed host refusing an SSH password ended the console session</h4>
+<p>A host refusing a password is a host problem, not a session problem, and must not log you out. Fixed.</p>
+<h3>What to attach when asking for help</h3>
+<pre><code>sysiblectl status controller  &gt; status.txt 2&gt;&amp;1
+sysiblectl certs              &gt; certs.txt  2&gt;&amp;1
+sysiblectl logs controller 500 &gt; logs.txt  2&gt;&amp;1
+# on the managed host, if the problem involves one:
+journalctl -u sysible-agent -n 500 &gt; agent.txt 2&gt;&amp;1</code></pre>
+<p>Say which host, and whether it is enrolled, revoked or never registered — those three produce different symptoms from the same screen.</p>
+<!-- END troubleshooting -->
 </div><footer><span class="foot-mark"><svg viewBox="-24 -26 48 52" width="30" height="33" role="img" aria-label="Sysible"><defs><linearGradient id="sgFoot" x1="-17" y1="-20" x2="17" y2="20" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#63c869"/><stop offset="1" stop-color="#5580ee"/></linearGradient></defs><path d="M0,-20 L17,-10 L17,10 L0,20 L-17,10 L-17,-10 Z" fill="none" stroke="url(#sgFoot)" stroke-width="2.5" stroke-linejoin="round"/><path d="M-6.5,-7.5 L1.2,0 L-6.5,7.5" fill="none" stroke="#7aa2ff" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/><rect x="3.2" y="3.6" width="5.6" height="5.6" rx="1" fill="#63c869"/></svg></span>Sysible Controller v3.0.0 — generated 2026-07-02 by tools/generate_docs.py</footer></body></html>

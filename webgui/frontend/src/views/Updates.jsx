@@ -43,12 +43,27 @@ const ST = { queued: "#7a7a7a", running: "#e0a83a", done: "#4ec07a", failed: "#e
 function InstallHostRow({ h }) {
   const [open, setOpen] = React.useState(false);
   const hasOut = (h.output || "").trim().length > 0;
+  // OPENABLE WHILE IT RUNS, not only once it has finished. The agent reports
+  // what the command has printed so far every couple of seconds, so a running
+  // host has something to read — and on the installs worth watching, twenty
+  // minutes of package transaction, it is the only thing there is to read.
+  // Clickable even before the first report lands: a row that cannot be opened
+  // is indistinguishable from one with nothing to say, which is what made this
+  // look like it had stopped working.
+  const running = h.status === "running";
+  const canOpen = hasOut || running;
+  const pre = React.useRef(null);
+  // Tail it. Each poll replaces the text, and without this the pane would sit
+  // at the top of the buffer showing the start of an upgrade that has moved on.
+  React.useEffect(() => {
+    if (open && running && pre.current) pre.current.scrollTop = pre.current.scrollHeight;
+  }, [open, running, h.output]);
   return (
     <div style={{ borderTop: "1px solid var(--border)" }}>
-      <div className="spread" style={{ padding: "5px 8px", cursor: hasOut ? "pointer" : "default", gap: 8 }}
-           onClick={() => hasOut && setOpen((o) => !o)}>
+      <div className="spread" style={{ padding: "5px 8px", cursor: canOpen ? "pointer" : "default", gap: 8 }}
+           onClick={() => canOpen && setOpen((o) => !o)}>
         <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <span className="faint" style={{ width: 10 }}>{hasOut ? (open ? "▾" : "▸") : ""}</span>
+          <span className="faint" style={{ width: 10 }}>{canOpen ? (open ? "▾" : "▸") : ""}</span>
           <span className="dot" style={{ background: ST[h.status] || C.faint }} />
           <span>{h.host}</span>
         </span>
@@ -62,11 +77,21 @@ function InstallHostRow({ h }) {
           <CopyButton text={() => h.output} title="Copy this host's update output" />
         </div>
       )}
-      {open && hasOut && (
-        <pre style={{ margin: 0, maxHeight: 260, overflow: "auto", background: "#0d1117", color: "#c9d1d9",
+      {open && (
+        <pre ref={pre}
+             style={{ margin: 0, maxHeight: 260, overflow: "auto", background: "#0d1117", color: "#c9d1d9",
                       borderTop: "1px solid var(--border)", padding: "8px 10px",
                       fontFamily: "ui-monospace, Menlo, monospace", fontSize: 12, whiteSpace: "pre-wrap" }}>
-          {h.output}
+          {hasOut ? h.output : (
+            /* Opened before the first report. Say which of the two silences
+               this is, rather than showing an empty black box: an older agent
+               reports nothing at all and the output arrives only at the end. */
+            <span style={{ color: "#8b949e" }}>
+              Waiting for this host to print something. If nothing appears, its
+              agent predates live output and will report everything at once when
+              the command finishes.
+            </span>
+          )}
         </pre>
       )}
     </div>

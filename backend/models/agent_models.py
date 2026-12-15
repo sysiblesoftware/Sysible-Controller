@@ -59,6 +59,10 @@ _MEASUREMENTS_MAX = _int_env("SYSIBLE_MAX_MEASUREMENTS_BYTES", 512 * 1024)
 _COMMAND_MAX = _int_env("SYSIBLE_MAX_COMMAND_BYTES", 1024 * 1024)
 _RESULT_MAX = _int_env("SYSIBLE_MAX_RESULT_BYTES", 4 * 1024 * 1024)
 _PTY_DATA_MAX = _int_env("SYSIBLE_MAX_PTY_CHUNK_BYTES", 512 * 1024)
+# One progress report's per-stream cap. Comfortably above the agent's own 64 KiB
+# tail so a slightly newer agent is never rejected by a slightly older
+# controller, and far below the finished result's cap, which is the whole point.
+_PROGRESS_MAX = _int_env("SYSIBLE_MAX_PROGRESS_BYTES", 256 * 1024)
 
 
 def _bounded_dict(v, cap, name):
@@ -168,6 +172,21 @@ class TaskResultRequest(BaseModel):
     agent_secret: str = Field(max_length=_ID_MAX)
     task_id: int
     result: str = Field(max_length=_RESULT_MAX)
+
+
+class TaskProgressRequest(BaseModel):
+    """Agent -> controller: what a task has printed SO FAR, while it still runs.
+
+    A TAIL of each stream, not appended chunks: a months-behind package
+    transaction prints megabytes, and re-sending all of it every couple of
+    seconds would make watching an install cost more than running it. It also
+    makes the report idempotent -- a later one simply replaces an earlier one,
+    so a command re-run under sudo overwrites its own probe output instead of
+    printing underneath it.
+    """
+    agent_secret: str = Field(max_length=_ID_MAX)
+    stdout: str = Field(default="", max_length=_PROGRESS_MAX)
+    stderr: str = Field(default="", max_length=_PROGRESS_MAX)
 
 
 class PtyOutputRequest(BaseModel):

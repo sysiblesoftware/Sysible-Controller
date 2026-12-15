@@ -2518,7 +2518,8 @@ def _install_set(job_id, hid, status, code=None, output=None):
                 break
 
 
-def _install_one(entry, cmd, token=None, become_password=None, description=None):
+def _install_one(entry, cmd, token=None, become_password=None, description=None,
+                 on_progress=None):
     """Run one host's install as the initiating operator (RBAC: runuser -u
     <admin> under the host's sudo policy — same privilege path as every other
     operator write action), polling the agent task up to ~30 min so the real
@@ -2559,6 +2560,18 @@ def _install_one(entry, cmd, token=None, become_password=None, description=None)
         if r is not None:
             text = (r.get("stdout") or "") + (("\n" + r["stderr"]) if r.get("stderr") else "")
             return {"ok": r.get("code") == 0, "code": r.get("code"), "output": text.strip()}
+        # Nothing is finished, but something may have been PRINTED. An upgrade
+        # runs for minutes and used to say nothing at all until it was over, so
+        # the console had a spinner and no way to tell a slow transaction from a
+        # wedged one. Entirely optional: an older agent reports no progress and
+        # this stays None, exactly as before.
+        if on_progress is not None:
+            try:
+                partial = dispatch.poll_entry_progress(entry, tid)
+            except Exception:
+                partial = None
+            if partial:
+                on_progress(partial)
         _t.sleep(2.0)
     return {"ok": False, "code": None, "output": "timed out waiting for host to finish"}
 
@@ -2610,9 +2623,13 @@ def fleet_updates_install(body: InstallUpdatesRequest, request: Request,
 
         def do(h):
             _install_set(job_id, h["id"], "running")
+            # While it runs, the row carries whatever the host has printed so
+            # far; the final result replaces it with the whole output.
             res = _install_one(entry_by_id[h["id"]], cmd,
                                token=token, become_password=become_by_id.get(h["id"]),
-                               description=install_desc)
+                               description=install_desc,
+                               on_progress=lambda text, _hid=h["id"]:
+                                   _install_set(job_id, _hid, "running", output=text))
             _install_set(job_id, h["id"], "done" if res["ok"] else "failed", res["code"], res["output"])
 
         try:

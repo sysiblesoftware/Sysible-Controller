@@ -17,7 +17,7 @@ import shlex
 from client.api import get_agents
 from client._api_users import (
     list_hosts, exec_remote, queue_command_on_hosts, get_result_by_task,
-    parse_task_output, build_user_sync_command, sync_hosts,
+    parse_task_output, build_user_sync_command, sync_hosts, get_task_progress,
 )
 
 
@@ -369,6 +369,26 @@ def poll_entry_result(entry, task_id):
         # a precise hint instead of raw "sudo: 1 incorrect password attempt".
         "error": _sudo_hint(entry) if (code not in (0, None) and sudo_auth_failed(stderr)) else None,
     }
+
+
+def poll_entry_progress(entry, task_id):
+    """What a still-running task has printed so far, as one text, or None.
+
+    The counterpart to poll_entry_result: that answers nothing at all until the
+    agent reports back, which on a package upgrade is a twenty-minute silence.
+    Both streams are joined the way the finished result joins them, so the live
+    view and the final output read the same rather than differing in shape at
+    the moment one replaces the other.
+    """
+    entry = _underlying_entry(entry)
+    got = get_task_progress(entry["id"], task_id)
+    if not got:
+        return None
+    text = (got.get("stdout") or "")
+    err = (got.get("stderr") or "")
+    if err:
+        text = (text + "\n" + err) if text else err
+    return text.strip() or None
 
 
 def sync_entry_users(entry):

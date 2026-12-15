@@ -2265,6 +2265,65 @@ def pty_is_session(session_id):
         return session_id in _PTY
 
 
+# ---------------------------------------------------------------------------
+# LIVE TASK OUTPUT. What a command has printed so far, while it still runs.
+#
+# Beside the PTY buffers because it is the same kind of thing: ephemeral state
+# streamed outbound by the agent, meaningful for seconds, and replaced by an
+# authoritative record (there, the session ending; here, the task result) that
+# IS stored. Losing all of it on a restart costs a tail nobody can act on any
+# more, which is why none of it goes near the database.
+# ---------------------------------------------------------------------------
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS = {}       # task_id -> {host_id, stdout, stderr, ts}
+# Bounded two ways, because both are reachable: a fleet-wide install puts one
+# entry per host in here at once, and nothing deletes an entry whose agent died
+# mid-command without ever reporting a result.
+_PROGRESS_MAX_TASKS = int(os.getenv("SYSIBLE_MAX_PROGRESS_TASKS", "500"))
+_PROGRESS_TTL = float(os.getenv("SYSIBLE_PROGRESS_TTL", "3600"))
+
+
+def task_progress_push(task_id, host_id, stdout, stderr):
+    """Replace this task's tail. REPLACE, not append: the agent sends the last
+    N characters of each stream every couple of seconds, so the newest report
+    is the whole truth and a re-run under sudo overwrites its own probe."""
+    now = time.time()
+    with _PROGRESS_LOCK:
+        _PROGRESS[int(task_id)] = {"host_id": host_id, "stdout": stdout or "",
+                                   "stderr": stderr or "", "ts": now}
+        if len(_PROGRESS) > _PROGRESS_MAX_TASKS:
+            for tid, v in sorted(_PROGRESS.items(), key=lambda kv: kv[1]["ts"]):
+                if len(_PROGRESS) <= _PROGRESS_MAX_TASKS:
+                    break
+                _PROGRESS.pop(tid, None)
+
+
+def task_progress_read(task_id, host_id=None):
+    """The tail, or None when there is none for this task.
+
+    A STALE ENTRY IS NO ENTRY. An agent that was killed mid-command never sends
+    a result, so its last tail would otherwise sit here reading as live for as
+    long as the controller runs -- a console showing an install still going an
+    hour after the machine rebooted.
+    """
+    with _PROGRESS_LOCK:
+        got = _PROGRESS.get(int(task_id))
+        if not got:
+            return None
+        if host_id is not None and got["host_id"] != host_id:
+            return None
+        if time.time() - got["ts"] > _PROGRESS_TTL:
+            _PROGRESS.pop(int(task_id), None)
+            return None
+        return dict(got)
+
+
+def task_progress_done(task_id):
+    """Drop a finished task's tail -- the result supersedes it."""
+    with _PROGRESS_LOCK:
+        _PROGRESS.pop(int(task_id), None)
+
+
 def pty_push_output(session_id, host_id, data, ended=False):
     """Agent -> controller: append shell output. Returns True if the browser has
     closed the session, which tells the agent to stop and kill the shell."""

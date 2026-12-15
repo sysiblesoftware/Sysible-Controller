@@ -97,6 +97,7 @@ from backend.models.agent_models import (
     PtyOutputRequest,
     SelfDisenrollRequest,
     TaskCreateRequest,
+    TaskProgressRequest,
     TaskResultRequest,
 )
 from backend.models.environment_models import (
@@ -2088,6 +2089,11 @@ def post_task_result(host_id: str, body: TaskResultRequest):
 
     applied = submit_task_result(body.task_id, body.host_id, body.result)
 
+    # The tail is superseded the moment the real result lands, and leaving it
+    # would have the console show a truncated preview beside the full output.
+    from backend.remote_routes import task_progress_done
+    task_progress_done(body.task_id)
+
     # Only act on the FIRST valid result for a dispatched task. A duplicate /
     # retried result (task already 'done') or a result for a never-dispatched
     # task is ignored, so side effects like the SSH-enable registration below
@@ -2102,6 +2108,45 @@ def post_task_result(host_id: str, body: TaskResultRequest):
     return {
         "status": "recorded" if applied else "ignored"
     }
+
+
+@app.post("/agents/{host_id}/tasks/{task_id}/progress")
+def post_task_progress(host_id: str, task_id: int, body: TaskProgressRequest):
+    """What a task has printed so far, while it is still running.
+
+    THE COMMAND OUTPUT USED TO ARRIVE ONCE, AT THE END. An agent runs a package
+    upgrade for twenty minutes and says nothing until it is over, so the console
+    could only show a spinner -- there was nothing to open, which is exactly
+    what was reported about watching an install.
+
+    Same ownership rule as a result: an authenticated agent may only report on a
+    task that was queued for IT. Without that a valid agent could write into
+    another host's live output, which is read by an operator deciding whether an
+    upgrade is going well.
+
+    Kept in memory and never written to the task row: this is a tail that is
+    superseded seconds later and made meaningless by the final result, and a
+    DB write every two seconds per host is a cost with nothing to show for it.
+    """
+    verify_agent(host_id, body.agent_secret)
+    owner = get_task_host(task_id)
+    if owner is None or owner != host_id:
+        raise HTTPException(status_code=404, detail="Unknown task for this host")
+    from backend.remote_routes import task_progress_push
+    task_progress_push(task_id, host_id, body.stdout, body.stderr)
+    return {"ok": True}
+
+
+@app.get("/agents/{host_id}/tasks/{task_id}/progress",
+         dependencies=[Depends(require_api_key)])
+def get_task_progress(host_id: str, task_id: int):
+    """The console's side of the same thing, through the controller's own API
+    key — the agent secret authenticates writes, never reads."""
+    from backend.remote_routes import task_progress_read
+    got = task_progress_read(task_id, host_id)
+    if got is None:
+        return {"running": False, "stdout": "", "stderr": "", "ts": None}
+    return {"running": True, **got}
 
 
 # =========================================================

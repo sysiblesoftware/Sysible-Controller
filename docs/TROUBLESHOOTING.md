@@ -144,6 +144,29 @@ such and dropped those hosts from the selection.
 They must not. If they do, one of them is reading a cached sweep that describes
 a different fleet than the one you are looking at.
 
+### An install is running and the host's row cannot be opened
+
+It can now. Open a host while it is still installing and the pane tails what
+the command has printed so far, refreshed every few seconds.
+
+This never worked before: the agent ran the command with a single buffered call
+and posted the output once, at the end, so there was nothing for the row to
+show until the host had finished. On a months-behind machine that is twenty
+minutes of spinner with no way to tell a slow transaction from a wedged one.
+The agent now reports the tail of each stream while the command runs, over the
+outbound channel it already uses.
+
+If the pane says it is waiting and nothing ever appears, that host's agent
+predates the feature and will report everything at once when the command
+finishes. Agents self-update: a host reporting an older build is sent the
+update on its own heartbeat, so this resolves itself without anyone pressing
+anything.
+
+What you see while it runs is a TAIL — the last 64 KB of each stream, which is
+what fits on a screen and what bounds the cost of reporting it. The full output
+replaces it the moment the command finishes, so nothing is lost; the Copy button
+on a finished host copies everything.
+
 ### A nightly patch run reached 14 of 16 hosts and reported failure
 
 That is not a failed run. Partial reach is reported as partial reach.

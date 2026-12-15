@@ -75,21 +75,51 @@ on such a build.
 
 ### Every agent went unreachable at once after the controller's host rebooted
 
-A reboot can hand the Controller's host a new DHCP lease. The Controller notices
-— it watches which address the fleet actually dials it at — and once it is sure,
-it reissues its TLS certificate for the new address and rewrites its own
-configuration. **Settings → Controller** says so, naming the old address, the new
-one and what happened to the certificate.
+A reboot can hand the Controller's host a new DHCP lease. Every agent already
+enrolled has **one** address written into `/opt/sysible-agent/sysible_agent.env`
+as `SYSIBLE_CONTROLLER=`, and no second candidate to fall back to, so when that
+address stops answering they all fail at TCP at once. All of them going quiet
+together is the signature: one change on the Controller, not many failures on
+the hosts.
 
-Half of that repair is not automatic. Agents enrolled before the move still dial
-the **old** address: the move changes what this Controller advertises to the next
-host, not what is already installed on the ones you have. Repoint them with
-`migrate_agent.sh` from the enrollment bundle — they keep their identity and
-re-attach — or give the host a static address and set it in the same panel.
+Confirm it on any one host:
 
-The same panel lists every address the fleet is reaching this Controller at, with
-the request and peer counts behind each, so the address to pin is the one with
-the traffic rather than a guess.
+```
+grep SYSIBLE_CONTROLLER /opt/sysible-agent/sysible_agent.env
+journalctl -u sysible-agent -n 50
+```
+
+**The fastest fix is to give the Controller's host that address back** — a static
+address or a DHCP reservation. The whole fleet returns on its own with no
+per-host work, and the pinned certificates still match, because they were issued
+for that address. Check with `sysiblectl certs`.
+
+**Two things that look like they fix this and do not.** *Migrate* queues a
+re-point task per host, and an agent collects tasks by polling the Controller —
+these agents cannot poll, so the tasks are never read. *Repair agent trust* does
+go over SSH, but it pushes the trust anchor and restarts the service; it never
+rewrites `SYSIBLE_CONTROLLER`. If you must keep the new address, the working
+route is `sudo ./migrate_agent.sh https://NEW-IP:9000` on each host, from the
+enrollment bundle, over SSH or Ansible — identity is kept and they re-attach —
+or re-enrolling each host from the console, which SSHes in and rewrites the env.
+
+**What the Controller does on its own, and what it cannot.** It watches which
+address the fleet actually dials it at, and once an address has been reached
+enough times, by enough different hosts, over a long enough window, it reissues
+its TLS certificate for that address and rewrites its own configuration.
+**Settings → Controller** then says so, naming both addresses.
+
+That cannot help the case above. The evidence it needs can only come from agents
+that can still reach it, and when the whole fleet is pinned to one dead literal
+IP, none can. So it has nothing to move to — and in that case the panel says
+exactly that: *Nothing is reaching this controller at `<address>`*, with how many
+agents are pointed at it. Treat that as the signal to do one of the two things
+above; it will not clear by itself, and it does not mean the Controller is down.
+
+Half of a repair that *does* happen is still not automatic. Agents enrolled
+before a move keep dialling the old address: the move changes what the
+Controller advertises to the next host, not what is already installed on the
+ones you have. Repoint them with `migrate_agent.sh`, or pin the address.
 
 If the panel says the Controller **could not** move itself, the certificate
 reissue failed and it deliberately left the address alone — a Controller that is
@@ -97,6 +127,10 @@ unreachable can be recovered, one that is reachable but untrusted looks like an
 attack. It is still advertising the old address, so new enrollments will be given
 an address nobody can reach. Fix the certificate (**Settings → TLS / Certificates**,
 or `sysiblectl certs --fix`) or set the address by hand.
+
+The same panel lists every address the fleet is reaching this Controller at, with
+the request and peer counts behind each, so the address to pin is the one with
+the traffic rather than a guess.
 
 Self-repair can be switched off with `SYSIBLE_ADDRESS_SELF_REPAIR=0`; with it off
 the Controller reports the unexpected address, with the evidence, and changes

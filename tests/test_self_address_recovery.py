@@ -424,3 +424,134 @@ def test_self_repair_off_is_not_marked_as_blocked(monkeypatch):
     assert not out.get("blocked"), (
         "self-repair being off is a setting, not a failure; marking it blocked "
         "would put a stuck-controller warning on a healthy one: %r" % (out,))
+
+
+# ------------------------------------- stranded: dead address, no replacement
+def _stranded_pass(monkeypatch, *, advertised="192.168.8.135", agents=3,
+                   sightings=None):
+    """A pass where the advertised address is silent and nothing has earned it.
+
+    `sightings` is what the fleet HAS been reaching, if anything -- by default
+    nothing at all, which is what a fleet pinned to one dead literal IP looks
+    like from inside the controller.
+    """
+    from backend import app as app_mod, db
+    db.init_db()
+    db.set_controller_config("", advertised, "ip", 9000)
+    monkeypatch.setattr(app_mod, "_ADDR_SELF_REPAIR", True)
+    monkeypatch.setattr(db, "list_agents",
+                        lambda: [{"host_id": f"h{i}", "revoked": False}
+                                 for i in range(agents)])
+    app_mod._addr_sightings.clear()
+    app_mod._addr_last_heal.clear()
+    for addr, peer in (sightings or []):
+        sa.observe(app_mod._addr_sightings, addr, peer)
+    app_mod._address_watch_pass()
+    return dict(app_mod._addr_last_heal)
+
+
+def test_a_dead_address_with_no_candidate_is_recorded_anyway(monkeypatch):
+    """The hole this closes.
+
+    assess() only names a candidate an address has EARNED -- MIN_SIGHTINGS from
+    MIN_SOURCES peers over MIN_SPREAD. When the whole fleet is pinned to one
+    literal IP and the controller's host reboots onto a different lease, nothing
+    reaches the controller at all, so no candidate can ever be earned and the
+    pass returned here having recorded nothing. The console then showed an empty
+    panel in the exact situation it was written to describe.
+    """
+    out = _stranded_pass(monkeypatch)
+
+    assert out.get("stranded") is True, (
+        "the advertised address is reaching nobody and nothing was recorded for "
+        "the console: %r" % (out,))
+    assert out.get("old") == "192.168.8.135", out
+    assert out.get("healed") is False and not out.get("new"), (
+        "nothing moved and there is nothing to move to: %r" % (out,))
+    assert out.get("reason"), "no evidence recorded: %r" % (out,)
+
+
+def test_a_stranded_report_says_how_much_of_the_fleet_is_on_it(monkeypatch):
+    out = _stranded_pass(monkeypatch, agents=12)
+    assert out.get("enrolled") == 12, (
+        "the console cannot say how many hosts this strands: %r" % (out,))
+
+
+def test_a_controller_with_no_agents_yet_is_not_stranded(monkeypatch):
+    """Silence from nobody is not evidence of anything.
+
+    A controller waiting for its first enrollment has never told a single host
+    to dial it, so its address not being reached says nothing at all. A standing
+    warning from the moment of install is how a real one gets ignored.
+    """
+    out = _stranded_pass(monkeypatch, agents=0)
+    assert out == {}, (
+        "a fresh controller with no agents is being warned about: %r" % (out,))
+
+
+def test_a_live_address_is_never_reported_as_stranded(monkeypatch):
+    """The advertised address being reached is the whole no-op case."""
+    from backend import app as app_mod
+    now = time.time()
+    out = _stranded_pass(monkeypatch, sightings=[])
+    assert out.get("stranded") is True       # baseline: silent
+
+    # Now let it be reached, and run another pass.
+    app_mod._addr_last_heal.clear()
+    sa.observe(app_mod._addr_sightings, "192.168.8.135", "10.0.0.7", now=now)
+    app_mod._address_watch_pass()
+    assert app_mod._addr_last_heal == {}, (
+        "the address is being reached and the console is still being told it is "
+        "stranded: %r" % (app_mod._addr_last_heal,))
+
+
+def test_the_warning_clears_once_the_address_is_reached_again(monkeypatch):
+    """A stranded report is a CURRENT condition, not history.
+
+    A completed move stays on the panel -- the operator still has agents to
+    repoint afterwards. "Nothing is reaching you" must not: once the fleet is
+    back, a warning saying it is not is worse than no warning at all.
+    """
+    from backend import app as app_mod
+    _stranded_pass(monkeypatch)
+    assert app_mod._addr_last_heal.get("stranded") is True
+
+    sa.observe(app_mod._addr_sightings, "192.168.8.135", "10.0.0.7",
+               now=time.time())
+    app_mod._address_watch_pass()
+
+    assert app_mod._addr_last_heal == {}, (
+        "the fleet is back and the panel still says nothing is reaching us: %r"
+        % (app_mod._addr_last_heal,))
+
+
+def test_a_completed_move_is_not_cleared_by_a_later_healthy_pass(monkeypatch):
+    """The other half of the rule above, and the one easy to break with it.
+
+    After a move the new address IS being reached, so every later pass takes the
+    not-stale branch. If that branch cleared the record, the "we moved you, your
+    agents still dial the old address" notice would last one minute -- and the
+    whole point of it is that it is read later.
+    """
+    from backend import app as app_mod
+    out = _pass(monkeypatch, self_repair=True)
+    assert out.get("healed") is True
+
+    moved_to = out["new"]
+    sa.observe(app_mod._addr_sightings, moved_to, "10.0.0.7", now=time.time())
+    app_mod._address_watch_pass()
+
+    assert app_mod._addr_last_heal.get("healed") is True, (
+        "the record of the move was wiped by a healthy pass: %r"
+        % (app_mod._addr_last_heal,))
+
+
+def test_a_standing_stranded_report_does_not_keep_resetting_its_clock(monkeypatch):
+    """The timestamp should say when the fleet went quiet, not when the watch
+    last ran. A clock that reads "a moment ago" every minute tells an operator
+    nothing about how long this has been true."""
+    from backend import app as app_mod
+    first = _stranded_pass(monkeypatch)
+    app_mod._address_watch_pass()
+    assert dict(app_mod._addr_last_heal)["at"] == first["at"], (
+        "the stranded timestamp moved on a pass that found nothing new")

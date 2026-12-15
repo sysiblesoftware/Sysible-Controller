@@ -373,6 +373,52 @@ _ADDR_CHECK_SECONDS = int(os.getenv("SYSIBLE_ADDRESS_CHECK_SECONDS", "60"))
 _ADDR_SELF_REPAIR = os.getenv("SYSIBLE_ADDRESS_SELF_REPAIR", "1") != "0"
 
 
+def _note_stranded(verdict: dict, cfg: dict, _db) -> None:
+    """Report a dead advertised address even when there is no replacement for it.
+
+    This is the case the self-repair exists for and the one it cannot act on.
+    assess() will only name a candidate that agents have demonstrably reached --
+    MIN_SIGHTINGS times, from MIN_SOURCES distinct peers, spread over MIN_SPREAD.
+    When every agent in the fleet is pinned to one literal IP and the controller's
+    host comes back from a reboot on a different lease, NOTHING reaches the
+    controller at the new address: the agents fail at TCP, and the only traffic
+    left is the operator's own browser, which is one peer. So assess() returns
+    stale with no candidate, forever, and until now the pass returned here and
+    recorded nothing at all. The console stayed blank in exactly the situation it
+    was built to describe, and the operator found out from a silent fleet.
+
+    There is no candidate to offer and there never will be, but there is
+    something to say: the hosts that ought to be dialling this address are not.
+    """
+    import time as _t
+    if not verdict.get("stale"):
+        # The address is live. If a previous pass reported it stranded, that
+        # condition is over and the warning goes with it -- unlike a completed
+        # move, which is history an operator still needs after the fact.
+        if _addr_last_heal.get("stranded"):
+            _addr_last_heal.clear()
+        return
+    try:
+        enrolled = [a for a in _db.list_agents() if not a.get("revoked")]
+    except Exception:  # noqa: BLE001
+        return        # cannot tell who should be dialling; say nothing
+    if not enrolled:
+        # Nothing has ever been told to dial this address, so its silence is not
+        # evidence of anything. A controller waiting for its first enrollment is
+        # not a stranded one, and a standing warning on a fresh install is how
+        # this notice would get ignored when it matters.
+        return
+    if _addr_last_heal.get("stranded") and _addr_last_heal.get("old") == (cfg.get("ip") or ""):
+        return        # already reported; don't keep moving the timestamp
+    _addr_last_heal.clear()
+    _addr_last_heal.update({"at": _t.time(), "healed": False, "stranded": True,
+                            "old": cfg.get("ip") or "",
+                            "enrolled": len(enrolled),
+                            "reason": verdict["reason"]})
+    print("[controller] stranded: " + verdict["reason"]
+          + f" ({len(enrolled)} enrolled agent(s) are pointed at it)")
+
+
 def _address_watch_pass():
     """One pass of the watch: persist the tally, and move the address if it has
     earned it. Separate from the loop below so that both outcomes -- repaired,
@@ -387,6 +433,7 @@ def _address_watch_pass():
         return            # "all" mode re-resolves on every bundle already
     verdict = self_address.assess(_addr_sightings, cfg.get("ip") or "")
     if not verdict["candidate"]:
+        _note_stranded(verdict, cfg, _db)
         return
     if not _ADDR_SELF_REPAIR:
         print("[controller] address drift: " + verdict["reason"]

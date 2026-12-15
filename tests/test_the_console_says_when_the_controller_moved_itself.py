@@ -83,6 +83,12 @@ SEEN_ONLY = dict(HEALED, healed=False, note="", reason="seen at 192.168.1.40 by 
 # reaching it at. Nothing fixes that on its own.
 BLOCKED = dict(HEALED, healed=False, blocked=True,
                note="left the address alone: could not reissue TLS (no key material)")
+# The state with NO replacement address, which is the one a fleet pinned to a
+# literal IP actually produces. There is no `new` here and there never will be:
+# the evidence assess() needs can only come from agents that can still reach us.
+STRANDED = {"old": "192.168.8.135", "healed": False, "stranded": True,
+            "enrolled": 12, "at": 1765000000,
+            "reason": "192.168.8.135 is never seen, and nothing else has earned replacing it"}
 
 SEEN = [
     {"address": "192.168.1.40", "count": 214, "sources": 7, "last": 1765000000},
@@ -197,6 +203,15 @@ def blocked_text(tmp_path_factory):
     cfg = {"ip": "192.168.1.22", "port": 9000, "address_mode": "ip",
            "address_repair": BLOCKED, "observed_addresses": SEEN}
     return _text(_build(tmp_path_factory.mktemp("blocked"), cfg))
+
+
+@pytest.fixture(scope="module")
+def stranded_text(tmp_path_factory):
+    cfg = {"ip": "192.168.8.135", "port": 9000, "address_mode": "ip",
+           "address_repair": STRANDED,
+           "observed_addresses": [{"address": "192.168.8.21", "count": 61,
+                                   "sources": 1, "last": 1765000000}]}
+    return _text(_build(tmp_path_factory.mktemp("stranded"), cfg))
 
 
 @pytest.fixture(scope="module")
@@ -336,3 +351,55 @@ def test_a_failed_move_does_not_send_anyone_round_the_fleet(blocked_text):
     assert "migrate_agent.sh" not in blocked_text, (
         "the address did not change; repointing the fleet would be work for "
         "nothing:\n" + blocked_text)
+
+
+# ------------------------------------ the address is dead and there is no other
+
+def test_a_dead_address_with_no_replacement_is_still_reported(stranded_text):
+    """The case this whole feature exists for, and the one it cannot act on.
+
+    Every agent pinned to one literal IP, the controller's host back from a
+    reboot on a different lease: nothing reaches it, so assess() never earns a
+    candidate, so the pass used to record nothing and this panel stayed blank.
+    """
+    assert "Nothing is reaching this controller" in stranded_text, (
+        "the configured address is dead, the fleet is on it, and the console "
+        "says nothing:\n" + stranded_text)
+    assert "192.168.8.135" in stranded_text
+
+
+def test_it_says_how_many_hosts_are_pointed_at_the_dead_address(stranded_text):
+    assert "12 enrolled agents" in stranded_text, (
+        "nothing says how much of the fleet this is:\n" + stranded_text)
+
+
+def test_it_says_that_migrate_cannot_fix_this(stranded_text):
+    """An operator who reaches for Migrate here loses an hour: it queues a task
+    per host, and a task is collected by an agent that polls. These cannot."""
+    low = stranded_text.lower()
+    assert "migrate" in low and "polling" in low, (
+        "nothing warns that the Migrate page cannot reach these agents:\n"
+        + stranded_text)
+
+
+def test_it_names_the_fix_that_needs_no_per_host_work(stranded_text):
+    low = stranded_text.lower()
+    assert "dhcp reservation" in low or "static address" in low, (
+        "the one-change fix -- give the host its old address back -- is not "
+        "offered:\n" + stranded_text)
+    assert "migrate_agent.sh" in stranded_text, (
+        "the per-host fallback is not named:\n" + stranded_text)
+
+
+def test_a_stranded_controller_is_not_described_as_having_moved(stranded_text):
+    for phrase in ("moved itself", "could not move itself", "being reached at"):
+        assert phrase not in stranded_text, (
+            f"nothing moved and nothing was attempted, but the panel says "
+            f"{phrase!r}:\n" + stranded_text)
+
+
+def test_a_stranded_controller_does_not_claim_a_former_address(stranded_text):
+    # 192.168.8.135 is still the configured address. "Was 192.168.8.135" would
+    # send an operator looking for a move that never happened.
+    assert "Was " not in stranded_text, (
+        "the panel implies the address changed; it did not:\n" + stranded_text)

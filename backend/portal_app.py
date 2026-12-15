@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+from urllib.parse import urlsplit
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
@@ -273,8 +274,37 @@ def _clear_login_failures(ip):
             _login_state.pop(ip, None)
 
 
+def _cross_site_post(request: Request) -> bool:
+    """True when a browser sent this POST from somewhere else.
+
+    The portal's session cookie is SameSite=Strict, so a cross-site form post
+    does not carry it and already fails -- this is the second lock, because that
+    one depends entirely on the browser and the portal is, in its own words, the
+    most exposed login on the platform.
+
+    REJECTS ONLY WHAT IT CAN PROVE. The portal has a cli=1 path (the copy-paste
+    curl command an operator runs on a host), and curl sends no Origin. Demanding
+    one, the way the IdP's browser-only pages do, would break provisioning. So a
+    request with no Origin and no Referer is left to the cookie's own protection;
+    one that carries either and does not match this host is refused outright.
+    """
+    self_host = (request.headers.get("x-forwarded-host")
+                 or request.headers.get("host") or "")
+    self_host = self_host.split(",")[0].strip().lower().rsplit(":", 1)[0].strip("[]")
+    for h in ("origin", "referer"):
+        v = request.headers.get(h)
+        if not v:
+            continue
+        host = (urlsplit(v).hostname or "").lower()
+        return not (self_host and host == self_host)
+    return False
+
+
 @app.post("/login")
 async def login(request: Request, username: str = Form(...), password: str = Form(...), cli: int = 0):
+    if _cross_site_post(request):
+        return Response("Request blocked (cross-site).\n", status_code=403,
+                        media_type="text/plain")
     # Logged either way (success or failure) so the Webserver Portal
     # Configuration page can show real login history, not just "is it
     # configured" - the host operator's IP is the only identifying
@@ -554,6 +584,9 @@ async def download_staged_file(filename: str, request: Request):
 
 @app.post("/files/upload")
 async def upload_file(request: Request, file: UploadFile = File(...)):
+    if _cross_site_post(request):
+        return Response("Request blocked (cross-site).\n", status_code=403,
+                        media_type="text/plain")
     token_cookie = request.cookies.get(SESSION_COOKIE)
 
     if not portal_auth.validate_session(token_cookie):

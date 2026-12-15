@@ -9,7 +9,7 @@ import shlex
 _BOOT_TARGETS = {"rescue", "emergency", "multi-user", "graphical"}
 # Conservative kernel-cmdline allowlist (params like "quiet splash
 # console=ttyS0,115200 nomodeset" - no shell metacharacters).
-_CMDLINE_RE = re.compile(r"^[\w =,.:/+\-]*$")  # literal space only — \s would admit newline/CR
+_CMDLINE_RE = re.compile(r"^[\w =,.:/+\-]*\Z")  # literal space only — \s would admit newline/CR
 
 
 def _grub_rebuild_fragment() -> str:

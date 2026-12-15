@@ -124,8 +124,10 @@ def _build(tmp, agents, hosts):
     # The view imports the real CopyButton. Stage it rather than stubbing it: it
     # needs nothing but React, so the bundle exercises the actual Copy control.
     (src / "components").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(FRONTEND / "src" / "components" / "CopyButton.jsx",
-                 src / "components" / "CopyButton.jsx")
+    # Every component the view imports, staged rather than stubbed. Listed here,
+    # so a new import in the view fails this bundle naming the missing file.
+    for comp in ("CopyButton.jsx", "RowMenu.jsx"):
+        shutil.copy2(FRONTEND / "src" / "components" / comp, src / "components" / comp)
     (src / "api.js").write_text(
         _STUB_API.replace("__AGENTS__", json.dumps(agents))
                  .replace("__HOSTS__", json.dumps(hosts)), encoding="utf-8")
@@ -164,6 +166,18 @@ def _drive(page_dir, after=None):
                  dot: (r.querySelector('.dot')||{}).className || '',
                  buttons: [...r.querySelectorAll('button')].map(b => b.textContent.trim()),
                }))""")
+        # THE ROW'S ACTIONS, which now live behind one \u22ef per row: ten to
+        # fifteen buttons for five hosts was the bloat complaint. Opened one row
+        # at a time and read, so these tests keep asking what a row OFFERS
+        # rather than what it happens to draw.
+        for i, row in enumerate(out["rows"]):
+            row["actions"] = list(row["buttons"])
+            trigger = pg.locator(".he-host").nth(i).locator("button", has_text="\u22ef")
+            if trigger.count() == 0:
+                continue
+            trigger.first.click()
+            row["actions"] += pg.locator("[role=menu] [role=menuitem]").all_text_contents()
+            pg.keyboard.press("Escape")
         out["body"] = pg.locator("body").text_content()
         out["calls"] = pg.evaluate("() => window.__calls || []")
         out["confirms"] = pg.evaluate("() => window.__confirms || []")
@@ -223,12 +237,12 @@ def test_an_ssh_only_host_offers_none_of_the_agent_actions(shown):
     is true for a row that has no agent at all, so they all rendered."""
     row = next(r for r in shown["rows"] if "ubuntu-lab" in r["name"])
     for gone in ("Revoke", "Reissue", "Resume", "Restore"):
-        assert gone not in row["buttons"], row["buttons"]
+        assert not any(gone in a for a in row["actions"]), row["actions"]
 
 
 def test_an_ssh_only_host_can_be_forgotten(shown):
     row = next(r for r in shown["rows"] if "ubuntu-lab" in r["name"])
-    assert "Forget" in row["buttons"], row["buttons"]
+    assert any("Forget" in a for a in row["actions"]), row["actions"]
 
 
 def test_an_ssh_only_host_has_no_checkbox(shown):
@@ -241,13 +255,14 @@ def test_an_ssh_only_host_has_no_checkbox(shown):
 def test_the_agent_rows_are_untouched(shown):
     row = next(r for r in shown["rows"] if "web-01" in r["name"])
     assert row["hasCheckbox"] is True
-    assert "Revoke" in row["buttons"] and "Reissue" in row["buttons"]
-    assert "Forget" not in row["buttons"]
+    assert any("Revoke" in a for a in row["actions"]), row["actions"]
+    assert any("Reissue" in a for a in row["actions"]), row["actions"]
+    assert not any("Forget" in a for a in row["actions"]), row["actions"]
 
 
 def test_select_all_does_not_reach_the_ssh_rows(tmp_path_factory):
     out = _drive(_build(tmp_path_factory.mktemp("select"), AGENTS, MERGED_HOSTS),
-                 after=lambda pg: pg.get_by_role("button", name="Select All", exact=True).click())
+                 after=lambda pg: pg.get_by_role("button", name="Select all", exact=True).click())
     assert out["checked"] == 2, f"{out['checked']} checked; only the two agents should be"
 
 
@@ -255,11 +270,12 @@ def test_forgetting_calls_the_single_host_route(tmp_path_factory):
     """Not the bulk DELETE. Until this screen called it, the only way to clear
     one stale record was the route that forgets every one of them."""
     def click_forget(pg):
-        # By text, not by role-name. Chromium computes a different accessible
-        # name for this one button than for its neighbours of identical shape,
-        # and chasing that is not what this test is about: it is about which
-        # route the click posts to.
-        pg.get_by_text("Forget", exact=True).click()
+        # Through the row's own overflow, which is where the per-row actions went
+        # when five hosts stopped drawing ten buttons. What this test is about is
+        # unchanged: which route the click posts to.
+        pg.locator(".he-host", has_text="ubuntu-lab").locator(
+            "button", has_text="\u22ef").first.click()
+        pg.get_by_role("menuitem", name="Forget SSH record").click()
     out = _drive(_build(tmp_path_factory.mktemp("forget"), AGENTS, MERGED_HOSTS),
                  after=click_forget)
     assert ["forget", "ubuntu-lab"] in out["calls"], out["calls"]

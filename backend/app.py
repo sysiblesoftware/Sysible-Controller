@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 
-from backend.agent_bundle import mint_agent_bundle, detect_local_ips, resolve_controller_addresses, bundle_addresses
+from backend.agent_bundle import mint_agent_bundle, detect_local_ips, resolve_controller_addresses, bundle_addresses, required_cert_addresses
 from backend import self_address
 from backend.auth import require_api_key, require_superuser, require_activity_viewer, acting_admin_name
 from backend.db import (
@@ -97,6 +97,7 @@ from backend.models.agent_models import (
     PtyOutputRequest,
     SelfDisenrollRequest,
     TaskCreateRequest,
+    TaskProgressRequest,
     TaskResultRequest,
 )
 from backend.models.environment_models import (
@@ -300,8 +301,14 @@ def require_api_key_or_gateway(request: Request):
     shared-secret path proves the request transited the gateway (the same trust boundary
     the console SSO exchange uses); superuser-gated routes keep their own admin-token
     check on top, so this only opens the api-key floor, never the role floor."""
-    from backend.auth import valid_api_key
-    if valid_api_key(request.headers.get("x-api-key")):
+    # api_caller, not valid_api_key: it accepts the machine key OR a named
+    # service account. Checking only the machine key here would accept a service
+    # account on every route gated by require_api_key and 401 it on the fleet and
+    # remote-transport routes gated by this one -- a credential that works on
+    # some of the API is worse than one that works on none of it, because the
+    # failure looks like a bug in the caller.
+    from backend.auth import api_caller
+    if api_caller(request.headers.get("x-api-key")):
         return
     if _gateway_secret_ok(request):
         return
@@ -366,9 +373,94 @@ _ADDR_CHECK_SECONDS = int(os.getenv("SYSIBLE_ADDRESS_CHECK_SECONDS", "60"))
 _ADDR_SELF_REPAIR = os.getenv("SYSIBLE_ADDRESS_SELF_REPAIR", "1") != "0"
 
 
-def _address_watch_loop():
+def _note_stranded(verdict: dict, cfg: dict, _db) -> None:
+    """Report a dead advertised address even when there is no replacement for it.
+
+    This is the case the self-repair exists for and the one it cannot act on.
+    assess() will only name a candidate that agents have demonstrably reached --
+    MIN_SIGHTINGS times, from MIN_SOURCES distinct peers, spread over MIN_SPREAD.
+    When every agent in the fleet is pinned to one literal IP and the controller's
+    host comes back from a reboot on a different lease, NOTHING reaches the
+    controller at the new address: the agents fail at TCP, and the only traffic
+    left is the operator's own browser, which is one peer. So assess() returns
+    stale with no candidate, forever, and until now the pass returned here and
+    recorded nothing at all. The console stayed blank in exactly the situation it
+    was built to describe, and the operator found out from a silent fleet.
+
+    There is no candidate to offer and there never will be, but there is
+    something to say: the hosts that ought to be dialling this address are not.
+    """
+    import time as _t
+    if not verdict.get("stale"):
+        # The address is live. If a previous pass reported it stranded, that
+        # condition is over and the warning goes with it -- unlike a completed
+        # move, which is history an operator still needs after the fact.
+        if _addr_last_heal.get("stranded"):
+            _addr_last_heal.clear()
+        return
+    try:
+        enrolled = [a for a in _db.list_agents() if not a.get("revoked")]
+    except Exception:  # noqa: BLE001
+        return        # cannot tell who should be dialling; say nothing
+    if not enrolled:
+        # Nothing has ever been told to dial this address, so its silence is not
+        # evidence of anything. A controller waiting for its first enrollment is
+        # not a stranded one, and a standing warning on a fresh install is how
+        # this notice would get ignored when it matters.
+        return
+    if _addr_last_heal.get("stranded") and _addr_last_heal.get("old") == (cfg.get("ip") or ""):
+        return        # already reported; don't keep moving the timestamp
+    _addr_last_heal.clear()
+    _addr_last_heal.update({"at": _t.time(), "healed": False, "stranded": True,
+                            "old": cfg.get("ip") or "",
+                            "enrolled": len(enrolled),
+                            "reason": verdict["reason"]})
+    print("[controller] stranded: " + verdict["reason"]
+          + f" ({len(enrolled)} enrolled agent(s) are pointed at it)")
+
+
+def _address_watch_pass():
+    """One pass of the watch: persist the tally, and move the address if it has
+    earned it. Separate from the loop below so that both outcomes -- repaired,
+    and reported-but-not-repaired -- are reachable from a test without a thread.
+    """
     import time as _t
     from backend import db as _db, tls_manager as _tls
+    self_address.prune(_addr_sightings)
+    self_address.save(_db, _addr_sightings)
+    cfg = _db.get_controller_config()
+    if cfg.get("address_mode") != "ip":
+        return            # "all" mode re-resolves on every bundle already
+    verdict = self_address.assess(_addr_sightings, cfg.get("ip") or "")
+    if not verdict["candidate"]:
+        _note_stranded(verdict, cfg, _db)
+        return
+    if not _ADDR_SELF_REPAIR:
+        print("[controller] address drift: " + verdict["reason"]
+              + " (self-repair is off)")
+        _addr_last_heal.clear()
+        # The reason goes in too, not just to the log. The console shows this
+        # verbatim, and "the configured address is wrong" without the evidence
+        # for it is an assertion an operator has no way to check.
+        _addr_last_heal.update({"at": _t.time(), "healed": False,
+                                "old": cfg.get("ip") or "",
+                                "new": verdict["candidate"],
+                                "reason": verdict["reason"],
+                                "note": "self-repair is off"})
+        return
+    out = self_address.heal(_db, _tls, cfg, verdict["candidate"])
+    out["at"] = _t.time()
+    out["reason"] = verdict["reason"]
+    _addr_last_heal.clear()
+    _addr_last_heal.update(out)
+    print("[controller] " + ("moved from " if out["healed"] else "could not move from ")
+          + f"{out['old']} to {out['new']}: {verdict['reason']}"
+          + (f" — {out['note']}" if out["note"] else ""))
+
+
+def _address_watch_loop():
+    import time as _t
+    from backend import db as _db
     try:
         _addr_sightings.update(self_address.load(_db))
     except Exception:  # noqa: BLE001
@@ -376,31 +468,7 @@ def _address_watch_loop():
     while True:
         _t.sleep(_ADDR_CHECK_SECONDS)
         try:
-            self_address.prune(_addr_sightings)
-            self_address.save(_db, _addr_sightings)
-            cfg = _db.get_controller_config()
-            if cfg.get("address_mode") != "ip":
-                continue          # "all" mode re-resolves on every bundle already
-            verdict = self_address.assess(_addr_sightings, cfg.get("ip") or "")
-            if not verdict["candidate"]:
-                continue
-            if not _ADDR_SELF_REPAIR:
-                print("[controller] address drift: " + verdict["reason"]
-                      + " (self-repair is off)")
-                _addr_last_heal.clear()
-                _addr_last_heal.update({"at": _t.time(), "healed": False,
-                                        "old": cfg.get("ip") or "",
-                                        "new": verdict["candidate"],
-                                        "note": "self-repair is off"})
-                continue
-            out = self_address.heal(_db, _tls, cfg, verdict["candidate"])
-            out["at"] = _t.time()
-            out["reason"] = verdict["reason"]
-            _addr_last_heal.clear()
-            _addr_last_heal.update(out)
-            print("[controller] " + ("moved from " if out["healed"] else "could not move from ")
-                  + f"{out['old']} to {out['new']}: {verdict['reason']}"
-                  + (f" — {out['note']}" if out["note"] else ""))
+            _address_watch_pass()
         except Exception as _exc:  # noqa: BLE001
             print(f"[controller] address watch: {_exc}")
 
@@ -465,6 +533,78 @@ def verify_agent(host_id: str, agent_secret: str):
 
     if not agent_secret_matches(host_id, agent_secret):
         raise HTTPException(status_code=401, detail="Invalid agent secret")
+
+
+# =========================================================
+# SERVICE ACCOUNTS (superuser-only)
+# =========================================================
+# Named, individually revocable API identities. They replace reaching for the one
+# machine key in /opt/sysible/api_key.txt for every integration: that key has no
+# name, no owner and no individual revocation, so the audit log could only ever
+# say "an API key" and taking one integration's access away meant rotating the
+# credential for all of them.
+#
+# SCOPE IS THE API-KEY FLOOR, DELIBERATELY NOT THE ROLE FLOOR. A service account
+# satisfies require_api_key; it does NOT satisfy require_superuser, whose comment
+# spells out why that separation exists. Handing automation the superuser role is
+# a decision with real consequences and it is not made implicitly here.
+#
+# Managing them is itself superuser work -- minting an API credential is granting
+# access -- so these routes carry both gates, like every other admin route.
+@app.get("/admin/service-accounts",
+         dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def list_service_accounts_route():
+    from backend.db import list_service_accounts
+    return {"accounts": list_service_accounts()}
+
+
+@app.post("/admin/service-accounts",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def create_service_account_route(body: dict = Body(...),
+                                 actor: str = Depends(acting_admin_name)):
+    """Mint one. THE KEY IS IN THIS RESPONSE AND NOWHERE ELSE -- only its hash is
+    stored, and no endpoint can read it back. Said plainly in the payload so the
+    console can say it to the operator before they close the dialog."""
+    from backend.db import create_service_account, log_activity
+    try:
+        account, key = create_service_account(
+            (body or {}).get("name"), (body or {}).get("description", ""), actor)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    log_activity(actor, "", f"created service account '{account['name']}'",
+                 source="service-accounts")
+    return {"account": account, "key": key,
+            "note": "This key is shown once. Store it now — it cannot be retrieved."}
+
+
+@app.post("/admin/service-accounts/{sid}/disabled",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def set_service_account_disabled_route(sid: int, body: dict = Body(...),
+                                       actor: str = Depends(acting_admin_name)):
+    """Pause or resume one. Disabling takes effect on the NEXT request, because
+    resolve_service_account refuses a disabled row rather than filtering later."""
+    from backend.db import get_service_account, set_service_account_disabled, log_activity
+    acct = get_service_account(sid)
+    if not acct:
+        raise HTTPException(status_code=404, detail="No such service account.")
+    disabled = bool((body or {}).get("disabled"))
+    set_service_account_disabled(sid, disabled)
+    log_activity(actor, "", f"{'disabled' if disabled else 'enabled'} service "
+                            f"account '{acct['name']}'", source="service-accounts")
+    return {"status": "ok", "disabled": disabled}
+
+
+@app.delete("/admin/service-accounts/{sid}",
+            dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def delete_service_account_route(sid: int, actor: str = Depends(acting_admin_name)):
+    from backend.db import get_service_account, delete_service_account, log_activity
+    acct = get_service_account(sid)
+    if not acct:
+        raise HTTPException(status_code=404, detail="No such service account.")
+    delete_service_account(sid)
+    log_activity(actor, "", f"deleted service account '{acct['name']}'",
+                 source="service-accounts")
+    return {"status": "deleted"}
 
 
 # =========================================================
@@ -2010,6 +2150,11 @@ def post_task_result(host_id: str, body: TaskResultRequest):
 
     applied = submit_task_result(body.task_id, body.host_id, body.result)
 
+    # The tail is superseded the moment the real result lands, and leaving it
+    # would have the console show a truncated preview beside the full output.
+    from backend.remote_routes import task_progress_done
+    task_progress_done(body.task_id)
+
     # Only act on the FIRST valid result for a dispatched task. A duplicate /
     # retried result (task already 'done') or a result for a never-dispatched
     # task is ignored, so side effects like the SSH-enable registration below
@@ -2024,6 +2169,45 @@ def post_task_result(host_id: str, body: TaskResultRequest):
     return {
         "status": "recorded" if applied else "ignored"
     }
+
+
+@app.post("/agents/{host_id}/tasks/{task_id}/progress")
+def post_task_progress(host_id: str, task_id: int, body: TaskProgressRequest):
+    """What a task has printed so far, while it is still running.
+
+    THE COMMAND OUTPUT USED TO ARRIVE ONCE, AT THE END. An agent runs a package
+    upgrade for twenty minutes and says nothing until it is over, so the console
+    could only show a spinner -- there was nothing to open, which is exactly
+    what was reported about watching an install.
+
+    Same ownership rule as a result: an authenticated agent may only report on a
+    task that was queued for IT. Without that a valid agent could write into
+    another host's live output, which is read by an operator deciding whether an
+    upgrade is going well.
+
+    Kept in memory and never written to the task row: this is a tail that is
+    superseded seconds later and made meaningless by the final result, and a
+    DB write every two seconds per host is a cost with nothing to show for it.
+    """
+    verify_agent(host_id, body.agent_secret)
+    owner = get_task_host(task_id)
+    if owner is None or owner != host_id:
+        raise HTTPException(status_code=404, detail="Unknown task for this host")
+    from backend.remote_routes import task_progress_push
+    task_progress_push(task_id, host_id, body.stdout, body.stderr)
+    return {"ok": True}
+
+
+@app.get("/agents/{host_id}/tasks/{task_id}/progress",
+         dependencies=[Depends(require_api_key)])
+def get_task_progress(host_id: str, task_id: int):
+    """The console's side of the same thing, through the controller's own API
+    key — the agent secret authenticates writes, never reads."""
+    from backend.remote_routes import task_progress_read
+    got = task_progress_read(task_id, host_id)
+    if got is None:
+        return {"running": False, "stdout": "", "stderr": "", "ts": None}
+    return {"running": True, **got}
 
 
 # =========================================================
@@ -2199,8 +2383,19 @@ def agent_rp_manifest(host_id: str, body: dict = Body(...),
             detail=f"{len(entries)} entries in one chunk; the limit is "
                    f"{flashback.MAX_MANIFEST_ENTRIES}. Send the manifest in "
                    "smaller pieces.")
+    drop = (body or {}).get("drop") or []
+    if not isinstance(drop, list):
+        raise HTTPException(status_code=400, detail="drop must be a list")
+    if len(drop) > flashback.MAX_MANIFEST_ENTRIES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{len(drop)} paths to drop in one chunk; the limit is "
+                   f"{flashback.MAX_MANIFEST_ENTRIES}.")
+    # host_id comes from the PATH, which verify_agent just authenticated --
+    # never from the body, which is the agent's to write.
     return _flashback_or_503(flashback.rp_manifest,
-                             int((body or {}).get("point_id") or 0), entries)
+                             int((body or {}).get("point_id") or 0), entries, drop,
+                             host_id=host_id)
 
 
 @app.post("/agents/{host_id}/restore-point/blobs")
@@ -2219,7 +2414,8 @@ def agent_rp_blobs(host_id: str, body: dict = Body(...),
             detail=f"blob batch too large ({total} bytes); the limit is "
                    f"{flashback.MAX_BLOB_BATCH_BYTES}. Upload in smaller batches.")
     return _flashback_or_503(flashback.rp_blobs,
-                             int((body or {}).get("point_id") or 0), blobs)
+                             int((body or {}).get("point_id") or 0), blobs,
+                             host_id=host_id)
 
 
 @app.post("/agents/{host_id}/restore-point/seal")
@@ -2228,7 +2424,21 @@ def agent_rp_seal(host_id: str, body: dict = Body(...),
     from backend import flashback
     verify_agent(host_id, x_agent_secret or (body or {}).get("agent_secret") or "")
     return _flashback_or_503(flashback.rp_seal,
-                             int((body or {}).get("point_id") or 0))
+                             int((body or {}).get("point_id") or 0),
+                             host_id=host_id)
+
+
+@app.post("/agents/{host_id}/restore-point/fail")
+def agent_rp_fail(host_id: str, body: dict = Body(...),
+                  x_agent_secret: str = Header(default=None, alias="X-Agent-Secret")):
+    """An agent reporting that its capture stopped. Same authentication as every
+    other step of the capture: a host can only speak for itself."""
+    from backend import flashback
+    verify_agent(host_id, x_agent_secret or (body or {}).get("agent_secret") or "")
+    return _flashback_or_503(flashback.rp_fail,
+                             int((body or {}).get("point_id") or 0),
+                             str((body or {}).get("reason") or ""),
+                             host_id=host_id)
 
 
 @app.get("/agents/{host_id}/restore-point/pending")
@@ -2337,8 +2547,12 @@ def agent_config_restore_payload(host_id: str, restore_id: int,
         # life; the two days it was called Baseline it sent X-Baseline-*
         # alongside, never instead. Every agent build reads X-Flashback-*, so
         # this reaches all of them — including hosts powered off for weeks.
+        # Mode only when there is one. An empty X-Flashback-Mode would read to
+        # the agent as a recorded mode rather than as a snapshot that never had
+        # one, and those two must not look alike: only the second may fall back.
         headers={"X-Flashback-Path": meta["path"],
-                 "X-Flashback-Sha256": meta["sha256"]},
+                 "X-Flashback-Sha256": meta["sha256"],
+                 **({"X-Flashback-Mode": meta["mode"]} if meta.get("mode") else {})},
     )
 
 
@@ -3037,7 +3251,7 @@ def set_controller_config_route(body: SetControllerConfigRequest):
         from backend import tls_manager
         new_addrs = set(resolve_controller_addresses(result))
         if new_addrs and new_addrs != old_addrs:
-            if tls_manager.current_is_self_signed():
+            if tls_manager.current_is_ours_to_reissue():
                 # Do NOT regenerate the live cert here. uvicorn only rereads its
                 # cert on restart, so overwriting the served cert/trust now —
                 # while the OLD cert is still being served — leaves every TLS
@@ -3239,37 +3453,28 @@ def regenerate_self_signed_route():
     a hostname mismatch) — unlike the automatic regen on an address change, this
     works even when the config is already saved at the new value. Refuses to clobber
     an imported PKI certificate (regenerate that from your CA instead)."""
-    if not tls_manager.current_is_self_signed():
+    if not tls_manager.current_is_ours_to_reissue():
         raise HTTPException(
             status_code=400,
             detail="A custom (PKI) certificate is installed — regenerating a self-signed "
                    "cert would replace it. Import an updated PKI cert instead.",
         )
-    # Cover BOTH the admin's saved address AND every current NIC IP. If the box's
-    # address changed (e.g. a new DHCP lease) the saved value is stale, and a cert
-    # whose SAN omits the live IP is exactly why agents hit a hostname mismatch —
-    # so clicking "Regenerate" appeared to "do nothing". Union (saved first) keeps
-    # any admin-set hostname/public IP while also covering where the box actually
-    # answers now, so the reissued cert matches the controller's real address.
-    addresses = list(resolve_controller_addresses(get_controller_config()))
-    for ip in detect_local_ips():
-        if ip not in addresses:
-            addresses.append(ip)
-    # Keep the INTERNAL service hostnames (SYSIBLE_TLS_HOSTS) in the SANs too, so a
-    # reissued cert still covers the names the BFF/agents connect by — in a container
-    # the console reaches the controller as https://controller:9000, and dropping
-    # 'controller'/'localhost' from the cert breaks every call after a regen. No-op
-    # when the var is unset (a normal host install).
-    for h in (os.getenv("SYSIBLE_TLS_HOSTS") or "").split(","):
-        h = h.strip()
-        if h and h not in addresses:
-            addresses.append(h)
+    # ONE definition of what the cert must cover, shared with `sysiblectl certs`,
+    # so the check and the regenerate can never disagree about the answer.
+    addresses = required_cert_addresses(get_controller_config())
     if not addresses:
         raise HTTPException(
             status_code=400,
             detail="Set the controller Hostname/IP first so the certificate can cover it.",
         )
-    info = tls_manager.regenerate_self_signed(hostnames=addresses)
+    try:
+        info = tls_manager.reissue_server_cert(hostnames=addresses)
+    except RuntimeError as e:
+        # The local CA is unusable -- ca.crt present, its key gone. Reissuing
+        # would mint a new CA over the one the fleet is pinned to and break every
+        # agent at once, so tls_manager refuses. Surface that as a 400 with the
+        # explanation rather than a 500 with none.
+        raise HTTPException(status_code=400, detail=str(e))
     # Re-trust the controller's OWN agent in place: a rotated self-signed cert
     # invalidates every pin, so without this the controller drops out of its own
     # fleet the instant you regenerate ("regenerate killed the enrollment").
@@ -3495,12 +3700,40 @@ def controller_update_log_route(lines: int = 400):
     return {"log": _read_update_log(lines)}
 
 
-@app.get("/controller-config/tls/trust-bundle", dependencies=[Depends(require_api_key)])
+@app.get("/controller-config/tls/trust-bundle")
 def download_trust_bundle_route():
     """Current trust.crt content - what an admin hands to GUI
     machines/agents that were enrolled before this cert was installed,
     so they can refresh their pinned copy by hand (new agent bundles
-    pick this up automatically already - see backend/agent_bundle.py)."""
+    pick this up automatically already - see backend/agent_bundle.py).
+
+    DELIBERATELY UNAUTHENTICATED, with the owner's sign-off. A trust anchor is
+    public material: it is the certificate this Controller asks everyone to
+    pin, it ships in every agent bundle, and the console offers it as a
+    download. It carries a public key, a name and a validity window, and no
+    secret whatsoever.
+
+    It reveals strictly LESS than the TLS handshake on this same port already
+    gives any caller unasked -- the server certificate, with every hostname and
+    IP in its SAN.
+
+    It has to be reachable without a key because the first thing a client needs
+    it for is establishing trust, which is the very thing it would need in
+    order to send a key safely. While this required one, Sysible Connect could
+    not bootstrap at all: it pinned the leaf it was served, which stopped being
+    verifiable the moment this Controller began issuing leaves from a local CA,
+    and reported
+
+        certificate verify failed: unable to get local issuer certificate
+
+    Requiring the key was also actively worse than not: the only way a client
+    could fetch this is over a connection it cannot yet verify, so the rule put
+    a credential on exactly the hop where a man in the middle could take it.
+
+    What a client pins is still its own decision. It should accept this only
+    after checking the anchor actually signed the certificate it was served --
+    which is what Connect's _trust_anchor() does.
+    """
 
     try:
         data = tls_manager.trust_bundle_bytes()

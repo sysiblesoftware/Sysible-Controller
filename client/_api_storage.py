@@ -66,7 +66,7 @@ def _devices_busy_guard(dev_list) -> str:
     return "; ".join(_device_busy_guard(d) for d in dev_list)
 
 
-_SAFE_LVM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+_SAFE_LVM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*\Z")
 
 
 def _validate_lvm_name(name: str, label: str) -> str:

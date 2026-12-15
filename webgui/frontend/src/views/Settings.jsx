@@ -12,6 +12,12 @@ export default function Settings({ initialTab, sso }) {
   // ALSO reachable without leaving SLOP (Administration → Apps hosts it).
   const TABS = [
     ...(sso ? [] : [["admins", "Administrators"], ["me", "My Account"]]),
+    // NOT behind the sso check. Administrators and My Account are hidden under
+    // SLOP SSO because there is one account store and it is SLOP's. A service
+    // account is not a person's login -- it is a machine credential for THIS
+    // Controller's API, which SLOP does not manage and cannot revoke. Hiding it
+    // under SSO would leave the one thing SSO does not cover unreachable.
+    ["service", "Service Accounts"],
     ["policy", "Password Policy"], ["controller", "Controller"],
     ["enrollacl", "Enrollment Access"], ["tls", "TLS / Certificates"],
     ["license", "License"], ["audit", "Audit Log"],
@@ -37,6 +43,7 @@ export default function Settings({ initialTab, sso }) {
       )}
       {tab === "admins" && <Admins />}
       {tab === "me" && <MyAccount />}
+      {tab === "service" && <ServiceAccounts />}
       {tab === "policy" && <PasswordPolicy />}
       {tab === "controller" && (
         <>
@@ -70,7 +77,18 @@ function InfoRow({ label, value }) {
 }
 function fmtDate(v) {
   if (v === null || v === undefined || v === "") return "—";
-  const d = new Date(v);
+  // A BARE NUMBER FROM THIS API IS EPOCH SECONDS. The controller stores times as
+  // time.time(), and new Date(n) reads a number as MILLISECONDS -- so every such
+  // timestamp rendered as a date in January 1970. The Audit Log tab has been
+  // showing 1/21/1970 for its whole life because of this; it was found while
+  // rendering the service-account list, which shares this helper.
+  //
+  // 1e11 is the cut: as milliseconds that is 1973, and no real timestamp in
+  // milliseconds is below it, so anything smaller is seconds. ISO strings are
+  // left alone and go straight to Date, which is what the TLS fields pass.
+  const n = typeof v === "number" ? v
+    : (typeof v === "string" && /^\d+(\.\d+)?$/.test(v) ? Number(v) : null);
+  const d = new Date(n !== null && n < 1e11 ? n * 1000 : v);
   return isNaN(d.getTime()) ? String(v) : d.toLocaleString();
 }
 // Pull CN=… out of an RFC4514 subject/issuer string for a friendlier field.
@@ -201,6 +219,146 @@ function Admins() {
 // Shared dialog for creating an administrator and resetting one's password.
 // Both flows offer a one-click strong-password generator with show/copy, so an
 // "initial password" is always easy to produce and hand off.
+// NAMED, REVOCABLE API IDENTITIES.
+//
+// Before this the Controller had one API credential: the machine key generated
+// into /opt/sysible/api_key.txt on first run. It authenticates everything, and it
+// has no name, no owner and no individual revocation -- so the activity log could
+// only ever say "an API key", and taking one integration's access away meant
+// rotating the credential for every integration at once.
+//
+// The key is shown ONCE, here, and never again: only its hash is stored and no
+// endpoint can read it back. That is deliberate and it has to be said on screen,
+// because the alternative -- a key someone can go and look up later -- is a
+// credential that every admin session can hand over.
+function ServiceAccounts() {
+  const [list, setList] = useState([]);
+  const [err, setErr] = useErr(); const [msg, setMsg] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState(""); const [desc, setDesc] = useState("");
+  const [fresh, setFresh] = useState(null);   // { name, key } — shown once
+
+  const load = () => api.serviceAccounts().then((d) => setList(d.accounts || [])).catch((e) => setErr(e.message));
+  useEffect(() => { load(); }, []);
+
+  async function create() {
+    setErr(""); setMsg("");
+    try {
+      const d = await api.createServiceAccount(name.trim(), desc.trim());
+      setFresh({ name: d.account.name, key: d.key });
+      setAdding(false); setName(""); setDesc(""); load();
+    } catch (e) { setErr(e.message); }
+  }
+
+  async function toggle(a) {
+    setErr(""); setMsg("");
+    try {
+      await api.setServiceAccountDisabled(a.id, !a.disabled);
+      setMsg(`${a.name} ${a.disabled ? "enabled" : "disabled"}.`
+        + (a.disabled ? "" : " It stops working on its next request."));
+      load();
+    } catch (e) { setErr(e.message); }
+  }
+
+  async function remove(a) {
+    if (!window.confirm(`Delete service account "${a.name}"? Anything using its key `
+      + `stops working immediately. This cannot be undone.`)) return;
+    setErr(""); setMsg("");
+    try { await api.deleteServiceAccount(a.id); setMsg(`Deleted ${a.name}.`); load(); }
+    catch (e) { setErr(e.message); }
+  }
+
+  return (
+    <div>
+      <div className="spread" style={{ marginBottom: 12 }}>
+        <strong>Service Accounts</strong>
+        <button className="btn sm" onClick={() => { setMsg(""); setErr(""); setFresh(null); setAdding(true); }}>
+          + Add Service Account
+        </button>
+      </div>
+      <div className="faint" style={{ marginBottom: 12, fontSize: 12.5 }}>
+        Named API credentials for automation — CI, scripts, another system calling
+        this Controller. Each one is revocable on its own and appears under its own
+        name in Activity, instead of every automated action reading as
+        &ldquo;an API key&rdquo;. They carry API access, not the superuser role.
+      </div>
+
+      {fresh && (
+        <div className="card" style={{ marginBottom: 12, borderColor: "var(--ok)" }}>
+          <strong>{fresh.name} created</strong>
+          <div className="faint" style={{ fontSize: 12.5, margin: "6px 0 8px" }}>
+            This is the only time this key is shown. It is stored hashed and cannot be
+            retrieved — copy it now, or delete the account and make another.
+          </div>
+          <div className="row" style={{ gap: 8, alignItems: "center" }}>
+            <code style={{ fontSize: 12.5, wordBreak: "break-all" }}>{fresh.key}</code>
+            <CopyButton text={fresh.key} />
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <button className="btn sm" onClick={() => setFresh(null)}>I have copied it</button>
+          </div>
+        </div>
+      )}
+
+      {adding && (
+        <div className="card" style={{ marginBottom: 12, maxWidth: 460 }}>
+          <h3 style={{ marginTop: 0 }}>New service account</h3>
+          <label>Name
+            <input value={name} onChange={(e) => setName(e.target.value)}
+                   placeholder="ci-runner" autoFocus />
+          </label>
+          <label>What uses it (optional)
+            <input value={desc} onChange={(e) => setDesc(e.target.value)}
+                   placeholder="GitHub Actions — nightly patch workflow" />
+          </label>
+          <div className="row" style={{ gap: 8, marginTop: 10 }}>
+            <button className="btn primary sm" disabled={!name.trim()} onClick={create}>Create</button>
+            <button className="btn sm" onClick={() => setAdding(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      <div className="card" style={{ padding: 0, overflowX: "auto" }}>
+        <table>
+          <thead><tr>
+            <th>Name</th><th>Key</th><th>Last used</th><th>Created</th>
+            <th style={{ textAlign: "right" }}>Actions</th>
+          </tr></thead>
+          <tbody>
+            {list.length === 0 && (
+              <tr><td colSpan={5} className="faint">
+                No service accounts. Automation is using the machine API key, which
+                cannot be revoked on its own.
+              </td></tr>
+            )}
+            {list.map((a) => (
+              <tr key={a.id} style={{ opacity: a.disabled ? 0.55 : 1 }}>
+                <td>
+                  <div>{a.name}{a.disabled && <span className="faint"> — disabled</span>}</div>
+                  {a.description && <div className="faint" style={{ fontSize: 12 }}>{a.description}</div>}
+                </td>
+                {/* The prefix is not secret and cannot authenticate; it is how a key
+                    found in someone's CI config is matched to the account to revoke. */}
+                <td><code style={{ fontSize: 12 }}>{a.key_prefix}…</code></td>
+                <td className="faint">{a.last_used ? fmtDate(a.last_used) : "never"}</td>
+                <td className="faint">{fmtDate(a.created)}</td>
+                <td style={{ textAlign: "right" }}>
+                  <button className="btn sm" onClick={() => toggle(a)}>{a.disabled ? "Enable" : "Disable"}</button>
+                  {" "}
+                  <button className="btn sm danger" onClick={() => remove(a)}>Delete</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {err && <div className="err" style={{ marginTop: 10 }}>{err}</div>}
+      {msg && <div className="ok" style={{ marginTop: 10 }}>{msg}</div>}
+    </div>
+  );
+}
+
+
 function AdminModal({ mode, username: fixedUser, onClose, onDone }) {
   const isAdd = mode === "add";
   const [username, setUsername] = useState(fixedUser || "");
@@ -311,11 +469,115 @@ function PasswordPolicy() {
   );
 }
 
+// WHAT THE ADDRESS WATCH LAST DID. The controller does not ask the box what its
+// address is — it watches which address the fleet actually reaches it at, and
+// moves itself when the advertised one has gone silent (backend/self_address.py).
+// That is the right behaviour for a box whose DHCP lease changed while nobody
+// was looking, and it was completely invisible: the move was recorded on this
+// very endpoint and printed to the service log, and nothing rendered it. The
+// only evidence an operator had was that the controller was suddenly at a
+// different address, which is how it gets reported — as a mystery.
+//
+// It stays on screen until the controller restarts. A fleet-wide address change
+// is not a toast.
+function AddressRepair({ repair }) {
+  // `stranded` carries no `new`: there is no replacement address, which is the
+  // whole point of it. Requiring one here is what kept this panel blank in the
+  // one situation it exists for.
+  if (!repair || (!repair.new && !repair.stranded)) return null;
+  const when = repair.at ? new Date(repair.at * 1000).toLocaleString() : null;
+  const moved = !!repair.healed;
+  const stranded = !moved && !!repair.stranded;
+  // Three different situations, and only one of them is routine. `blocked` is
+  // the controller having TRIED to move and failed -- it is now advertising an
+  // address the fleet is not reaching it at, and nothing will fix that on its
+  // own. Rendering that in the same quiet grey as "self-repair is off" is how
+  // the operator finds out from a stranded fleet instead of from this panel.
+  const blocked = !moved && !stranded && !!repair.blocked;
+  return (
+    <div className={moved || blocked || stranded ? "error-box" : "note"} role="alert"
+         style={{ marginBottom: 12, fontSize: 12.5 }}>
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>
+        {moved
+          ? <>This controller moved itself to <code>{repair.new}</code></>
+          : blocked
+          ? <>This controller could not move itself to <code>{repair.new}</code></>
+          : stranded
+          ? <>Nothing is reaching this controller at <code>{repair.old}</code></>
+          : <>This controller is being reached at <code>{repair.new}</code>, not its
+             configured address</>}
+      </div>
+      {stranded && (
+        // The hard part of this state is that it cannot fix itself and cannot
+        // be fixed from here: a re-point is a task, and a task is collected by
+        // an agent that polls. These agents cannot poll. Saying so is the
+        // difference between this notice and an hour spent on the Migrate page.
+        <div style={{ marginBottom: 4 }}>
+          {repair.enrolled
+            ? <>{repair.enrolled} enrolled {repair.enrolled === 1 ? "agent is" : "agents are"} pointed
+               at <code>{repair.old}</code> and </>
+            : <>Enrolled agents are pointed at <code>{repair.old}</code> and </>}
+          cannot reach it, so they cannot be sent a re-point either — <b>Migrate</b> queues a
+          task each agent has to collect by polling. Give this host <code>{repair.old}</code> back
+          (a static address or a DHCP reservation) and the fleet returns on its own, or run
+          <code>migrate_agent.sh</code> on each host over SSH.
+        </div>
+      )}
+      {blocked && (
+        <div style={{ marginBottom: 4 }}>
+          It is still advertising <code>{repair.old}</code>, which the fleet is not
+          reaching it at. Newly enrolled agents will be given that address and will
+          not come back. Fix the certificate, or set the address below by hand.
+        </div>
+      )}
+      {repair.old && !stranded && (
+        <div style={{ marginBottom: 4 }}>
+          Was <code>{repair.old}</code>{when ? <> · {when}</> : null}
+        </div>
+      )}
+      {repair.reason && <div className="faint" style={{ marginBottom: 4 }}>{repair.reason}</div>}
+      {repair.note && <div style={{ marginBottom: 4 }}>{repair.note}</div>}
+      {moved && (
+        // The half that is NOT automatic, and the half that strands a fleet.
+        <div>
+          Agents enrolled before this still dial <code>{repair.old}</code> — the move
+          changes what this controller advertises, not what is already installed.
+          Repoint them with <code>migrate_agent.sh</code> from the enrollment bundle
+          (they keep their identity and re-attach), or give this host a static
+          address and set it above.
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Which addresses the fleet is actually reaching this controller at. Useful on
+// its own when nothing has moved: it answers "which IP should I put here?" with
+// evidence instead of a guess.
+function ObservedAddresses({ seen, current }) {
+  const rows = (seen || []).filter((r) => r && r.address);
+  if (rows.length < 2) return null;   // one address, and it is the one in the box
+  return (
+    <div className="faint" style={{ fontSize: 12, marginBottom: 10 }}>
+      <div style={{ marginBottom: 2 }}>Reached at:</div>
+      {rows.map((r) => (
+        <div key={r.address} className="mono">
+          {r.address}{r.address === current ? " (configured)" : ""}
+          {" · "}{r.count} request{r.count === 1 ? "" : "s"} from {r.sources} peer{r.sources === 1 ? "" : "s"}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ControllerCfg() {
   const [cfg, setCfg] = useState(null);
   const [ver, setVer] = useState(null);
   const [err, setErr] = useErr(); const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
-  const [armRegen, setArmRegen] = useState(false);
+  const [armRegen, setArmRegen] = useState(false)
+  const [repairOpen, setRepairOpen] = useState(false)
+  const [repairUser, setRepairUser] = useState("root")
+  const [repairPw, setRepairPw] = useState("");
   useEffect(() => { api.controllerConfig().then(setCfg).catch((e) => setErr(e.message)); }, []);
   useEffect(() => { api.controllerVersion().then(setVer).catch(() => {}); }, []);
   if (!cfg) return <div className="empty"><span className="spin" /></div>;
@@ -358,10 +620,12 @@ function ControllerCfg() {
           )}
         </div>
       )}
+      <AddressRepair repair={cfg.address_repair} />
       <p className="faint" style={{ marginTop: 0, marginBottom: 10 }}>
         The controller is addressed by <b>IP</b> so agents never depend on DNS being configured
         on each host. Choose a single IP, or ship every detected NIC address.
       </p>
+      <ObservedAddresses seen={cfg.observed_addresses} current={cfg.ip} />
       <label className="field"><span>Address mode</span>
         <select value={cfg.address_mode === "all" ? "all" : "ip"} onChange={set("address_mode")}>
           <option value="ip">Single IP</option>
@@ -414,6 +678,45 @@ function ControllerCfg() {
             } catch (e) { setErr(e.message || "Regeneration failed."); }
             finally { setBusy(false); }
           }}>{busy ? <span className="spin" /> : (armRegen ? "Confirm regenerate" : "Regenerate self-signed cert")}</button>
+        {/* THE STEP THAT USED TO BE MANUAL, AND THEREFORE DIDN'T HAPPEN.
+            Regenerating invalidates every pinned copy in the fleet, and the old
+            instruction was to re-download the bundle or copy trust.crt onto each
+            host by hand. Asked for as "1 button click with creds to get
+            everything back online".
+            Credentials are typed here and passed straight through -- the console
+            never stores them, and the controller refuses the whole operation if
+            its own certificate cannot be verified at the address agents dial,
+            which is the one case where pushing an anchor fleet-wide fixes
+            nothing. */}
+        <button className="btn ghost" disabled={busy}
+          title="Push the current trust anchor to every enrolled agent over SSH, restart them, and verify each one can now verify this controller."
+          onClick={() => { setErr(""); setMsg(""); setRepairOpen((v) => !v) }}>
+          {repairOpen ? "Cancel re-trust" : "Re-trust all agents\u2026"}
+        </button>
+        {repairOpen && (
+          <div className="row" style={{ gap: 8, alignItems: "flex-end", flexWrap: "wrap", width: "100%" }}>
+            <label>SSH user<input value={repairUser} autoComplete="off"
+              onChange={(e) => setRepairUser(e.target.value)} /></label>
+            <label>SSH password<input type="password" value={repairPw} autoComplete="new-password"
+              onChange={(e) => setRepairPw(e.target.value)} /></label>
+            <button className="btn" disabled={busy || !repairPw}
+              onClick={async () => {
+                setErr(""); setMsg(""); setBusy(true);
+                try {
+                  const r = await api.repairAgentTrust({ username: repairUser, password: repairPw });
+                  // Per host, because "12 of 14" with no names is not actionable.
+                  const bad = (r.results || []).filter((x) => !x.ok)
+                    .map((x) => `${x.hostname || x.host}: ${x.detail}`);
+                  setMsg(`\u2713 Re-trusted ${r.repaired} of ${r.attempted} agents`
+                    + ` against ${r.controller}.`
+                    + (bad.length ? ` Still failing \u2014 ${bad.join("; ")}` : "")
+                    + " Each success was verified on the host, not just written.");
+                  setRepairPw("");
+                } catch (e) { setErr(e.message || "Re-trust failed."); }
+                finally { setBusy(false); }
+              }}>{busy ? <span className="spin" /> : "Re-trust now"}</button>
+          </div>
+        )}
         <button className="btn ghost" disabled={busy}
           title="Re-mint a fresh agent bundle for the CURRENT controller address/port with a new single-use enrollment token, and download it. Use after changing the controller IP or regenerating the cert."
           onClick={async () => {

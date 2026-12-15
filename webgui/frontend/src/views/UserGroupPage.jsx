@@ -90,6 +90,10 @@ export default function UserGroupPage({ initialTab } = {}) {
 
   const toggleCheck = (id) => setChecked((c) => c.includes(id) ? c.filter((x) => x !== id) : [...c, id]);
 
+  // Which way the two toolbar toggles will go.
+  const allChecked = hosts.length > 0 && hosts.every((h) => checked.includes(h.id));
+  const allCollapsed = groups.length > 0 && groups.every(([e]) => collapsed[e]);
+
   async function syncChecked() {
     if (checked.length === 0) { setSyncMsg("Check one or more hosts to sync."); return; }
     setSyncing(true); setErr(""); setSyncMsg(`Syncing ${checked.length} host(s)…`);
@@ -279,20 +283,31 @@ export default function UserGroupPage({ initialTab } = {}) {
       {/* LEFT: hosts */}
       <div className="host-pane">
         <strong style={{ fontSize: 13 }}>Target Hosts</strong>
+        {/* THE SAME THREE RULES AS ENROLLED HOSTS, which had this toolbar
+            almost verbatim. A pair of opposites is one control -- "Select All"
+            beside "Deselect All" always leaves one of them doing nothing, and
+            the same for Collapse/Expand -- and a button that acts on the
+            selection waits for one instead of sitting there greyed. Five
+            buttons at rest become three, and nothing is a click further away
+            than it was. */}
         <div className="ctl-row" style={{ marginTop: 8 }}>
           <button className="btn ghost sm" onClick={loadHosts}>Refresh</button>
-          <button className="btn ghost sm" onClick={() => setChecked(hosts.map((h) => h.id))}>Select All</button>
-          <button className="btn ghost sm" onClick={() => setChecked([])}>Deselect All</button>
+          <button className="btn ghost sm"
+                  onClick={() => setChecked(allChecked ? [] : hosts.map((h) => h.id))}>
+            {allChecked ? "Clear selection" : "Select all"}
+          </button>
+          <button className="btn ghost sm"
+                  onClick={() => setCollapsed(allCollapsed
+                    ? {} : Object.fromEntries(groups.map(([e]) => [e, true])))}>
+            {allCollapsed ? "Expand all" : "Collapse all"}
+          </button>
         </div>
-        <button className="btn sm" style={{ margin: "4px 0", width: "100%" }}
-                disabled={syncing} onClick={syncChecked}>
-          {syncing ? <span className="spin" /> : "Sync Checked Hosts"}
-        </button>
-        <div className="ctl-row">
-          <button className="btn ghost sm" onClick={() =>
-            setCollapsed(Object.fromEntries(groups.map(([e]) => [e, true])))}>Collapse</button>
-          <button className="btn ghost sm" onClick={() => setCollapsed({})}>Expand</button>
-        </div>
+        {checked.length > 0 && (
+          <button className="btn sm" style={{ margin: "4px 0", width: "100%" }}
+                  disabled={syncing} onClick={syncChecked}>
+            {syncing ? <span className="spin" /> : `Sync ${checked.length} checked host(s)`}
+          </button>
+        )}
         <div className="host-tree">
           {groups.map(([env, list]) => {
             const open = !collapsed[env];
@@ -438,7 +453,13 @@ function CreateUser({ checked, run, running }) {
       <Field label="Shell" value={sh} onChange={(e) => setSh(e.target.value)} />
       <button className="btn" style={{ marginTop: 14 }} disabled={running || !u.trim() || checked.length === 0}
               onClick={() => run("user_create", checked, { username: u, password: pw, shell: sh }, `Create user ${u}`)}>
-        {running ? <span className="spin" /> : `Create on ${checked.length} host(s)`}
+        {/* "Create on 0 host(s)" read like an offer to do something to nothing.
+            The button is the form's only action so it stays put -- hiding it
+            would leave a form with no visible way to submit -- but with no
+            hosts picked it says what is missing instead of counting to zero. */}
+        {running ? <span className="spin" />
+          : checked.length ? `Create on ${checked.length} host(s)`
+          : "Pick target hosts first"}
       </button>
     </div>
   );

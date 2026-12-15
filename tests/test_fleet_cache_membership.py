@@ -23,6 +23,7 @@ import time
 import pytest
 
 import webgui.server as srv
+from conftest import drain_updates_sweeps
 
 
 HOSTS_3 = ["hid-00", "hid-01", "hid-02"]
@@ -158,11 +159,40 @@ def test_an_expired_cache_is_refreshed_without_making_the_caller_wait(fleet):
         raise AssertionError("an expired cache was served and never refreshed")
 
 
-def test_refresh_still_bypasses_the_cache(fleet):
+def test_refresh_always_re_sweeps_even_when_the_cache_is_young(fleet):
+    """A rescan no longer BLOCKS on the sweep.
+
+    This asserted `cached is False` -- i.e. that Rescan ran the scan on the
+    request and returned its result. It no longer does: it starts the sweep,
+    hands back what is already known marked `stale`/`scanning`, and the console
+    polls until the numbers land (tests/test_a_rescan_does_not_hold_the_console.py).
+    Waiting ninety seconds, or a hundred and eighty with a metadata refresh,
+    did not make the counts any fresher.
+
+    What must NOT change is that the sweep genuinely runs. A young cache that
+    covers the whole fleet is exactly the state somebody presses Rescan in, and
+    if the request were served from it without scanning, the button would do
+    nothing at all.
+    """
     srv._UPDATES_CACHE["hosts"] = _rows(HOSTS_16)
     srv._UPDATES_CACHE["ts"] = time.time()
+    srv._UPDATES_REFRESHING["on"] = False
+    fleet["swept"] = 0
+
     r = srv.fleet_updates(refresh=1, live=0, user="admin")
-    assert r["cached"] is False
+    assert r["stale"] is True and r["scanning"] is True, r
+
+    for _ in range(300):
+        if fleet["swept"] >= len(HOSTS_16):
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(
+            f"Rescan served the cache and swept only {fleet['swept']} of "
+            f"{len(HOSTS_16)} hosts")
+    # The refresher is a real thread and this test's probe stub is a fixture.
+    # Leave none of it running into the next test.
+    drain_updates_sweeps()
 
 
 # ---- ...and the membership check must not become its own load ---------------

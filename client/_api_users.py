@@ -218,6 +218,24 @@ def get_result_by_task(host_id: str, task_id: int):
     return results[0] if results else None
 
 
+def get_task_progress(host_id: str, task_id: int):
+    """What a still-running task has printed so far, or None.
+
+    Never raises: this is a nicety on top of a command that is running
+    perfectly well without it, so a controller that does not have the route
+    (or a blip reaching it) must cost the live view and nothing else.
+    """
+    if task_id is None:
+        return None
+    try:
+        got = _request("GET", f"/agents/{host_id}/tasks/{task_id}/progress")
+    except Exception:
+        return None
+    if not isinstance(got, dict) or not got.get("running"):
+        return None
+    return got
+
+
 def get_latest_result(host_id: str, kind: str = None):
     params = {"kind": kind} if kind else {}
     results = _request("GET", f"/agents/{host_id}/results", params=params).get("results", [])

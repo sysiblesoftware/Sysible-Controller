@@ -6,7 +6,8 @@ One consistent, portable snapshot of everything a controller needs to be rebuilt
     copied with SQLite's online backup API, so it is transactionally consistent
     and needs no downtime to CAPTURE;
   * the data dir  — install API key, hosts.json, per-host SSH keys (remote_keys/);
-  * the cert dir  — TLS cert + private key + trust bundle (so a restored controller
+  * the cert dir  — the LOCAL CA (cert + key), the TLS cert + private key, and
+                    the trust bundle (so a restored controller
     keeps the SAME identity and pinned agents keep verifying it);
   * the run dir   — the secret-vault master key + session-signing keys (WITHOUT the
     master key, the encrypted secrets in the DB are unrecoverable).
@@ -37,7 +38,15 @@ SCHEMA_VERSION = 1
 # whatever else happens to sit in these dirs (logs, caches, sockets).
 _COMPONENTS = {
     "data": ["api_key.txt", "hosts.json", "remote_keys"],
-    "cert": ["server.crt", "server.key", "server.pem", "trust.crt"],
+    # ca.crt / ca.key FIRST, because they are the ones that matter. Agents pin
+    # the local CA, not the server certificate, so the CA key is what makes a
+    # restored controller able to go on issuing certificates the existing fleet
+    # already trusts. A backup without it restores a controller that serves fine
+    # and can never reissue: tls_manager refuses to mint a new CA over the one
+    # the fleet is pinned to, which is correct and also unrecoverable from this
+    # archive. This list is an ALLOWLIST, so leaving them out was silent.
+    "cert": ["ca.crt", "ca.key", "server.crt", "server.key", "server.pem",
+             "trust.crt"],
     "run": ["controller_secret.key", "webgui.secret", "webgui_sudo.key"],
 }
 
@@ -48,12 +57,13 @@ _COMPONENTS = {
 # it holds only hashes and vault-encrypted blobs, and those blobs are useless
 # without the vault master key we strip here.
 #   run/*                    → secret-vault master key + session-signing keys
+#   cert/ca.key              → the LOCAL CA's private key — the fleet's trust root
 #   cert/server.key|.pem     → TLS private key (host identity)
 #   data/api_key.txt         → bootstrap/enrollment API key
 #   data/remote_keys/**      → per-host SSH private keys
 _SECRET_MATCH = {
     "run": lambda rel: True,
-    "cert": lambda rel: rel in ("server.key", "server.pem"),
+    "cert": lambda rel: rel in ("ca.key", "server.key", "server.pem"),
     "data": lambda rel: rel == "api_key.txt" or Path(rel).parts[:1] == ("remote_keys",),
 }
 
@@ -219,6 +229,10 @@ def omitted_labels(manifest) -> list:
     for path in manifest.get("omitted", []):
         if path.startswith("run/"):
             labels.append("vault master key + session-signing keys")
+        elif path == "cert/ca.key":
+            labels.append("local CA private key (the fleet's trust root — "
+                          "without it this controller can never reissue a "
+                          "certificate the existing agents will accept)")
         elif path in ("cert/server.key", "cert/server.pem"):
             labels.append("TLS private key (host identity)")
         elif path == "data/api_key.txt":

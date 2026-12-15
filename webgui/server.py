@@ -1270,14 +1270,23 @@ def fleet_health(refresh: int = 0, user: str = Depends(require_login)):
             and (_t.time() - _HEALTH_CACHE["ts"]) < _HEALTH_TTL \
             and _cache_covers(_HEALTH_CACHE, _fleet_ids)
 
+    # THROUGH THE FRESHENER, like the other two sweeps. This endpoint served its
+    # cache raw, so it carried both faults the freshener exists to fix: a host
+    # back online still reading offline, and -- the reported one -- a host moved
+    # to another environment still grouped under the old one. A fifteen-second
+    # TTL makes that a short wrong answer rather than a long one, which is why it
+    # went unnoticed while posture and updates were fixed. Short and wrong is
+    # still wrong, and it is this screen's numbers the dashboard draws.
     if _fresh():
-        return {"hosts": _HEALTH_CACHE["hosts"], "cached": True, "ts": _HEALTH_CACHE["ts"]}
+        return {"hosts": _with_live_facts(_HEALTH_CACHE["hosts"]),
+                "cached": True, "ts": _HEALTH_CACHE["ts"]}
 
     with _HEALTH_LOCK:
         # Another request may have completed the sweep while we waited on the
         # lock — serve its result instead of re-sweeping.
         if _fresh():
-            return {"hosts": _HEALTH_CACHE["hosts"], "cached": True, "ts": _HEALTH_CACHE["ts"]}
+            return {"hosts": _with_live_facts(_HEALTH_CACHE["hosts"]),
+                    "cached": True, "ts": _HEALTH_CACHE["ts"]}
         return _fleet_health_sweep(force_live=bool(refresh))
 
 
@@ -1727,14 +1736,14 @@ def fleet_posture(refresh: int = 0, user: str = Depends(require_login)):
             and _cache_covers(_POSTURE_CACHE, _fleet_ids)
 
     if _fresh():
-        return {"hosts": _with_live_reachability(_POSTURE_CACHE["hosts"]),
+        return {"hosts": _with_live_facts(_POSTURE_CACHE["hosts"]),
                 "cached": True, "ts": _POSTURE_CACHE["ts"]}
 
     with _POSTURE_LOCK:
         # Re-check: another request may have just completed the sweep while we
         # waited for the lock, in which case serve its result instead of re-sweeping.
         if _fresh():
-            return {"hosts": _with_live_reachability(_POSTURE_CACHE["hosts"]),
+            return {"hosts": _with_live_facts(_POSTURE_CACHE["hosts"]),
                     "cached": True, "ts": _POSTURE_CACHE["ts"]}
         try:
             # Dashboard Compliance strip is agent-only (SSH-only hosts live in
@@ -1754,7 +1763,7 @@ def fleet_posture(refresh: int = 0, user: str = Depends(require_login)):
         # reported offline, with no posture at all, for the next five minutes --
         # and the dashboard grades eligibility from THIS flag, so a host that was
         # answering again could not be acted on. Same shape as the patch sweep.
-        return {"hosts": _with_live_reachability(hosts), "cached": False, "ts": now}
+        return {"hosts": _with_live_facts(hosts), "cached": False, "ts": now}
 
 
 def _prime_caches_loop():
@@ -1962,20 +1971,33 @@ def _updates_sweep(live: bool = False):
     return hosts, now
 
 
-def _kick_updates_refresh():
-    """Refresh the patch cache behind a reply that was served stale."""
+def _updates_scan_running() -> bool:
+    """True while a sweep is in flight, so a reply can say 'still counting'
+    instead of letting an aged number look like the final answer."""
+    with _UPDATES_REFRESH_GATE:
+        return bool(_UPDATES_REFRESHING["on"])
+
+
+def _kick_updates_refresh(live: bool = False) -> bool:
+    """Refresh the patch cache behind a reply. True if this call started it.
+
+    `live` carries the operator's choice through: a rescan asked to refresh repo
+    metadata must do that in the background too, or "Refresh metadata & rescan"
+    would quietly run the cheap scan instead.
+    """
     if not _claim_updates_refresh():
-        return
+        return False
 
     def work():
         try:
             with _UPDATES_LOCK:
-                _updates_sweep()
+                _updates_sweep(live=live)
         except Exception:
             pass          # next tick tries again; the stale answer still stands
         finally:
             _UPDATES_REFRESHING["on"] = False
     threading.Thread(target=work, name="sysible-updates-refresh", daemon=True).start()
+    return True
 
 
 # Started HERE, not beside the other loops: the first thing this thread does is
@@ -2035,8 +2057,9 @@ def _probe_updates(e, cmd, last_seen, now, poll_timeout=60, exec_timeout=None):
     return {**base, "online": True, "error": None, **u}
 
 
-def _with_live_reachability(hosts):
-    """Re-judge `online` from the CURRENT heartbeat, however old the scan is.
+def _with_live_facts(hosts):
+    """Re-read what is NOT a measurement -- `online` and `environment` -- from the
+    CURRENT inventory, however old the scan is.
 
     The patch sweep is cached for 15 minutes because counting packages is heavy.
     Reachability is not: it is one instant inventory call. Serving it from the
@@ -2052,22 +2075,50 @@ def _with_live_reachability(hosts):
     the scan really did skip it, and saying "offline" about a host that is
     answering right now is the contradiction itself. It is the scan that is out
     of date, not the host that is down.
+
+    ENVIRONMENT, for the same reason and then some. It is not a reading taken off
+    the host at all -- it is a field on the host's record that a person just
+    edited, and is now looking at this screen to see. Reported with two
+    screenshots: Host Enrollment showed five hosts under Dev, the patch screen
+    showed one, because the other four were assigned after that sweep ran and the
+    sweep had frozen the value. Re-reading it costs nothing: the inventory call
+    this function already makes carries it.
+
+    Keyed by host_id AND hostname because a sweep row can be either: an agent row
+    is keyed by host_id, while merge_duplicate_host_entries gives an agent+SSH row
+    the LABEL as its id. A host the agent inventory does not name is left exactly
+    as it was -- an SSH-only host keeps its own environment (hosts.json), and a
+    failed inventory call leaves every row alone rather than repainting the fleet
+    Unassigned.
     """
     try:
-        last_seen = {a.get("host_id"): a.get("last_seen") for a in api.get_agents()}
+        agents = api.get_agents()
     except Exception:
         return hosts                      # no inventory: leave the scan's own verdict
+    last_seen = {a.get("host_id"): a.get("last_seen") for a in agents}
+    env_by_key = {}
+    for a in agents:
+        env = a.get("environment") or ""
+        for k in (a.get("host_id"), a.get("hostname")):
+            if k:
+                env_by_key.setdefault(k, env)
     import time as _t
     now = _t.time()
     out = []
     for h in hosts:
         aid = h.get("id")
+        row = h
+        # The environment is refreshed on its own key: a merged row is named, not
+        # id'd, so gating it on `aid in last_seen` would skip precisely those.
+        # Only ever ON a row that already carries one -- never invent the field.
+        if aid in env_by_key and "environment" in h:
+            row = {**row, "environment": env_by_key[aid] or "Unassigned"}
         ls = (last_seen or {}).get(aid) if aid else None
         if aid is None or aid not in last_seen:
-            out.append(h)                 # SSH-only, or no longer enrolled
+            out.append(row)               # SSH-only, or no longer enrolled
             continue
         live = bool(ls and (now - ls) <= _AGENT_ONLINE_SECONDS)
-        row = {**h, "online": live}
+        row = {**row, "online": live}
         if live and h.get("error") == "offline":
             row["error"] = "not scanned — the host was unreachable when this ran"
         out.append(row)
@@ -2091,8 +2142,9 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
             and _cache_covers(_UPDATES_CACHE, _fleet_ids)
 
     if _fresh():
-        return {"hosts": _with_live_reachability(_UPDATES_CACHE["hosts"]),
-                "cached": True, "stale": False, "ts": _UPDATES_CACHE["ts"]}
+        return {"hosts": _with_live_facts(_UPDATES_CACHE["hosts"]),
+                "cached": True, "stale": False, "scanning": _updates_scan_running(),
+                "ts": _UPDATES_CACHE["ts"]}
 
     # STALE-WHILE-REVALIDATE. Whoever opened the console used to run the sweep
     # themselves: the request fanned out to every agent and blocked, up to the
@@ -2107,6 +2159,26 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
     # Only when the cache does not cover the fleet does this block: a sweep
     # missing a newly enrolled host is the bug `_cache_covers` exists to catch,
     # and a host silently absent from a patch rollup is worse than a wait.
+    # AND NEITHER DOES AN EXPLICIT RESCAN. Page load has been served
+    # stale-while-revalidate since "when I open controller it's still scanning
+    # the hosts" -- but pressing Rescan skipped this path entirely and ran the
+    # sweep on the request, so the button sat spinning for up to the per-host
+    # timeout: 90 seconds, or 180 with a metadata refresh. Reported as "these
+    # metadata scans are taking way too long", and the waiting was most of it.
+    #
+    # A rescan now starts the sweep and hands back what is already known, marked
+    # stale and scanning; the console polls and the rows settle as they land.
+    # The numbers are not fresher for having been waited on.
+    #
+    # Only with something to show: the first scan of a new installation has no
+    # cache at all, and an empty table with no explanation is worse than a wait,
+    # so that one case still blocks below.
+    if (refresh or live) and _UPDATES_CACHE["hosts"] is not None:
+        aged, aged_ts = _UPDATES_CACHE["hosts"], _UPDATES_CACHE["ts"]
+        _kick_updates_refresh(live=bool(live))
+        return {"hosts": _with_live_facts(aged), "cached": True,
+                "stale": True, "scanning": True, "ts": aged_ts}
+
     if (not refresh and not live) and _UPDATES_CACHE["hosts"] is not None \
             and _cache_covers(_UPDATES_CACHE, _fleet_ids):
         # Snapshot BEFORE kicking the refresh: the refresher writes to the same
@@ -2114,21 +2186,22 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
         # old scan's "stale" label. The flag has to describe what was returned.
         aged, aged_ts = _UPDATES_CACHE["hosts"], _UPDATES_CACHE["ts"]
         _kick_updates_refresh()
-        return {"hosts": _with_live_reachability(aged),
-                "cached": True, "stale": True, "ts": aged_ts}
+        return {"hosts": _with_live_facts(aged),
+                "cached": True, "stale": True, "scanning": True, "ts": aged_ts}
 
     with _UPDATES_LOCK:
         if _fresh():
-            return {"hosts": _with_live_reachability(_UPDATES_CACHE["hosts"]),
-                    "cached": True, "stale": False, "ts": _UPDATES_CACHE["ts"]}
+            return {"hosts": _with_live_facts(_UPDATES_CACHE["hosts"]),
+                    "cached": True, "stale": False,
+                    "scanning": _updates_scan_running(), "ts": _UPDATES_CACHE["ts"]}
         try:
             hosts, now = _updates_sweep(live=bool(live))
         except Exception as e:
             raise _bad_gateway(e)
         # Same path for a fresh scan: judged moments ago, so this is a no-op --
         # but one code path means the two can never drift into disagreeing.
-        return {"hosts": _with_live_reachability(hosts), "cached": False,
-                "stale": False, "ts": now}
+        return {"hosts": _with_live_facts(hosts), "cached": False,
+                "stale": False, "scanning": False, "ts": now}
 
 
 # ----------------------------------------------------------------------
@@ -2445,7 +2518,8 @@ def _install_set(job_id, hid, status, code=None, output=None):
                 break
 
 
-def _install_one(entry, cmd, token=None, become_password=None, description=None):
+def _install_one(entry, cmd, token=None, become_password=None, description=None,
+                 on_progress=None):
     """Run one host's install as the initiating operator (RBAC: runuser -u
     <admin> under the host's sudo policy — same privilege path as every other
     operator write action), polling the agent task up to ~30 min so the real
@@ -2486,6 +2560,18 @@ def _install_one(entry, cmd, token=None, become_password=None, description=None)
         if r is not None:
             text = (r.get("stdout") or "") + (("\n" + r["stderr"]) if r.get("stderr") else "")
             return {"ok": r.get("code") == 0, "code": r.get("code"), "output": text.strip()}
+        # Nothing is finished, but something may have been PRINTED. An upgrade
+        # runs for minutes and used to say nothing at all until it was over, so
+        # the console had a spinner and no way to tell a slow transaction from a
+        # wedged one. Entirely optional: an older agent reports no progress and
+        # this stays None, exactly as before.
+        if on_progress is not None:
+            try:
+                partial = dispatch.poll_entry_progress(entry, tid)
+            except Exception:
+                partial = None
+            if partial:
+                on_progress(partial)
         _t.sleep(2.0)
     return {"ok": False, "code": None, "output": "timed out waiting for host to finish"}
 
@@ -2537,9 +2623,13 @@ def fleet_updates_install(body: InstallUpdatesRequest, request: Request,
 
         def do(h):
             _install_set(job_id, h["id"], "running")
+            # While it runs, the row carries whatever the host has printed so
+            # far; the final result replaces it with the whole output.
             res = _install_one(entry_by_id[h["id"]], cmd,
                                token=token, become_password=become_by_id.get(h["id"]),
-                               description=install_desc)
+                               description=install_desc,
+                               on_progress=lambda text, _hid=h["id"]:
+                                   _install_set(job_id, _hid, "running", output=text))
             _install_set(job_id, h["id"], "done" if res["ok"] else "failed", res["code"], res["output"])
 
         try:
@@ -2830,6 +2920,40 @@ def download_docs(which: str = "full", user: str = Depends(require_login)):
     """Save the bundled offline HTML documentation as a file (for reading offline
     later). See /api/docs/view to read it in the browser."""
     return _doc_response(which, inline=False)
+
+
+# The documents link EACH OTHER by filename: the Quickstart ends with a link to
+# "Sysible_Controller_Documentation.html". Saved to disk side by side -- which is
+# what the offline manual exists for -- that resolves. Served from /api/docs/view
+# it resolves to /api/docs/Sysible_Controller_Documentation.html, and the SPA
+# catch-all answers anything under api/ with a hard 404, so the link worked in
+# exactly one of the two ways these documents are meant to be read.
+#
+# Rewriting the links would fix the console and break the saved copy, which is
+# the case the offline manual exists for. Answering to the same names fixes both,
+# and the documents stay portable files rather than something only this server
+# can render.
+#
+# MUST be registered after /api/docs/view and /api/docs/download: Starlette
+# matches in registration order, so declaring {filename} first would swallow
+# both of them. The names are an allowlist taken from _DOC_FILES, so the path
+# parameter cannot be walked out of the repository.
+_DOC_BY_FILENAME = {served: disk for served, disk in _DOC_FILES.values()}
+
+
+@app.get("/api/docs/{filename}")
+def docs_by_filename(filename: str, user: str = Depends(require_login)):
+    """Serve a bundled document under its own filename, so a link from one
+    document to another resolves the same way served as it does saved."""
+    disk_name = _DOC_BY_FILENAME.get(filename)
+    if not disk_name:
+        raise HTTPException(status_code=404, detail="Unknown documentation file.")
+    path = _REPO_ROOT / disk_name
+    if not path.exists():
+        raise HTTPException(status_code=404,
+                            detail="Documentation file is not bundled with this install.")
+    return FileResponse(str(path), media_type="text/html", filename=filename,
+                        content_disposition_type="inline")
 
 
 # ----------------------------------------------------------------------
@@ -3627,6 +3751,46 @@ def list_admins(request: Request, user: str = Depends(require_login)):
     return _wrap(lambda: _as_admin(request, lambda: {"administrators": api.list_administrators()}))
 
 
+# ---- service accounts: named, revocable API identities ---------------------
+# Superuser-gated on the controller, so these pass the admin token through the
+# same _as_admin path the administrator roster uses. Minting an API credential is
+# granting access; a sysadmin must not be able to do it or to read the list.
+@app.get("/api/service-accounts")
+def list_service_accounts(request: Request, user: str = Depends(require_login)):
+    return _wrap(lambda: _as_admin(request, lambda: {"accounts": api.list_service_accounts()}))
+
+
+class ServiceAccountCreate(BaseModel):
+    name: str
+    description: str = ""
+
+
+@app.post("/api/service-accounts")
+def create_service_account(body: ServiceAccountCreate, request: Request,
+                           user: str = Depends(require_login_changed)):
+    """The response carries the one-time key. It is NOT logged here and not
+    stored: the console shows it once and the operator copies it or loses it."""
+    return _wrap(lambda: _as_admin(request, lambda: api.create_service_account(
+        body.name, body.description)))
+
+
+class ServiceAccountDisabled(BaseModel):
+    disabled: bool
+
+
+@app.post("/api/service-accounts/{sid}/disabled")
+def set_service_account_disabled(sid: int, body: ServiceAccountDisabled, request: Request,
+                                 user: str = Depends(require_login_changed)):
+    return _wrap(lambda: _as_admin(request, lambda: api.set_service_account_disabled(
+        sid, body.disabled)))
+
+
+@app.delete("/api/service-accounts/{sid}")
+def delete_service_account(sid: int, request: Request,
+                           user: str = Depends(require_login_changed)):
+    return _wrap(lambda: _as_admin(request, lambda: api.delete_service_account(sid)))
+
+
 class AdminCreate(BaseModel):
     username: str
     password: str
@@ -3876,6 +4040,27 @@ def regenerate_self_signed(request: Request, user: str = Depends(require_superus
     return _wrap(lambda: _as_admin(request, lambda: api.regenerate_self_signed_cert()))
 
 
+class RepairTrustBody(BaseModel):
+    username: str = "root"
+    password: str
+    hosts: list = []
+    relay: str = None
+    restart_agent: bool = True
+
+
+@app.post("/api/repair-agent-trust")
+def repair_agent_trust(body: RepairTrustBody, request: Request,
+                       user: str = Depends(require_superuser_session)):
+    """Re-trust every enrolled agent from one set of SSH credentials.
+
+    Superuser-only, and the credentials are passed straight through -- nothing
+    here stores them. The controller refuses the whole operation when
+    cert_health reports anything that stops a TLS handshake, which is the one
+    case where pushing an anchor to the entire fleet changes nothing."""
+    return _wrap(lambda: _as_admin(request, lambda: api.repair_agent_trust(
+        body.username, body.password, body.hosts, body.relay, body.restart_agent)))
+
+
 class MigrateAgentsBody(BaseModel):
     new_url: str = ""
     host_ids: list[str] = []
@@ -3942,6 +4127,35 @@ def users_sync(body: UserSyncRequest, user: str = Depends(require_operator)):
 # ----------------------------------------------------------------------
 # Service Management — live installed/running services on one host
 # ----------------------------------------------------------------------
+# What the host says when it could not look. Kept beside the parser rather than
+# in it, because client/_api_process_service.py is the other end of the same
+# contract and the two have to be read together.
+_SVC_CANNOT_ASK = ("systemctl not available", "systemctl could not list units")
+
+
+def _service_names(stdout):
+    """(names, problem) from a service listing.
+
+    `problem` is the host's own sentence about why it could not look, and it is
+    never both. A caller that cannot tell the two apart shows an empty picker
+    for a host it never managed to ask.
+    """
+    names, seen, problem = [], set(), None
+    for ln in (stdout or "").splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+        if any(low.startswith(p) for p in _SVC_CANNOT_ASK):
+            problem = problem or ln
+            continue
+        name = ln.split()[0]
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names, problem
+
+
 class ServicesListRequest(BaseModel):
     host_id: str
     running: bool = False
@@ -3962,14 +4176,13 @@ def services_list(body: ServicesListRequest, request: Request, user: str = Depen
     r = _dispatch_one(entry, cmd, "command", None, _session_token(request), needs_sudo=False)
     if r.get("error") and not r.get("stdout"):
         raise HTTPException(status_code=502, detail=r["error"])
-    names, seen = [], set()
-    for ln in (r.get("stdout") or "").splitlines():
-        ln = ln.strip()
-        if not ln or ln.lower().startswith("systemctl not"):
-            continue
-        name = ln.split()[0]
-        if name and name not in seen:
-            seen.add(name); names.append(name)
+    names, problem = _service_names(r.get("stdout"))
+    if problem:
+        # NOT AN EMPTY LIST. This used to drop the explanation line and return
+        # [], so a host that could not be asked looked exactly like a host that
+        # runs nothing -- and both callers render `d.services || []` straight
+        # into the picker. They both show a thrown message, so throw it.
+        raise HTTPException(status_code=502, detail=f"{entry['label']}: {problem}")
     return {"host": entry["label"], "services": names}
 
 
@@ -4417,8 +4630,8 @@ def run_tool(action_name: str, body: RunRequest, request: Request, user: str = D
 # is injection-safe. Read-only + tokenless (no operator sudo needed for these
 # reads); require_operator (dispatches, so auditor-blocked).
 # ----------------------------------------------------------------------
-_FQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@:-]{0,127}$")
-_FQ_PATH_RE = re.compile(r"^/[A-Za-z0-9 ._/@:+-]{0,255}$")
+_FQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@:-]{0,127}\Z")
+_FQ_PATH_RE = re.compile(r"^/[A-Za-z0-9 ._/@:+-]{0,255}\Z")
 
 FLEET_QUERY_TYPES = {
     "package": {"label": "Package installed", "arg": "Package name", "example": "nginx", "group": "env", "summary": "match"},
@@ -4456,10 +4669,39 @@ def _fq_command(qtype, arg):
                 f"v=$(dpkg-query -W -f='${{Version}}' {arg} 2>/dev/null); "
                 f"elif command -v rpm >/dev/null 2>&1; then "
                 f"v=$(rpm -q --qf '%{{VERSION}}-%{{RELEASE}}' {arg} 2>/dev/null); "
-                f"case \"$v\" in *'is not installed'*) v='';; esac; fi; "
+                f"case \"$v\" in *'is not installed'*) v='';; esac; "
+                # ARCH. Without this a host with neither dpkg nor rpm answers
+                # with an empty value, which _fq_matched reads as "not present"
+                # -- so the console showed an em dash for nginx on both Arch
+                # hosts and summed "6 of 9" on a fleet where eight had it. The
+                # host answered correctly; the question was never asked.
+                #
+                # READ-ONLY, and that is the whole difference from the pacman
+                # call this codebase deliberately refuses. `-Sy <pkg>` is a
+                # partial upgrade and can leave a VM unbootable; `-Q` reads the
+                # local package database and syncs, downloads and writes
+                # nothing. Output is "<name> <version>", so strip to the first
+                # space. cmd_list_installed_packages has asked pacman for a
+                # long time -- this is the other asker catching up.
+                f"elif command -v pacman >/dev/null 2>&1; then "
+                f"v=$(pacman -Q {arg} 2>/dev/null); v=${{v#* }}; "
+                # AND A HOST WITH NONE OF THE THREE SAYS SO. Printing an empty
+                # value here would be the same lie one step further out: the
+                # console reads empty as "not installed".
+                f"else echo 'no dpkg, rpm or pacman on this host, so whether "
+                f"{arg} is installed cannot be read' >&2; exit 0; fi; "
                 f"printf 'SYSQUERY %s\\n' \"$v\"")
     if qtype == "service":
-        return f"printf 'SYSQUERY %s\\n' \"$(systemctl is-active {arg} 2>/dev/null || echo inactive)\""
+        # `systemctl is-active X || echo inactive` answers "inactive" on a host
+        # with no systemd at all -- a claim about a service nothing looked for.
+        # Say nothing and explain on stderr instead; probe() turns a missing
+        # SYSQUERY line into value=None and the console renders that as an
+        # amber "error" carrying this text, which is the honest answer.
+        return (f"if command -v systemctl >/dev/null 2>&1; then "
+                f"printf 'SYSQUERY %s\\n' \"$(systemctl is-active {arg} 2>/dev/null "
+                f"|| echo inactive)\"; "
+                f"else echo 'no systemctl on this host, so whether {arg} is "
+                f"running cannot be read' >&2; fi")
     if qtype == "user":
         return (f"if id -u {arg} >/dev/null 2>&1; then printf 'SYSQUERY uid=%s\\n' "
                 f"\"$(id -u {arg})\"; else printf 'SYSQUERY \\n'; fi")
@@ -4470,14 +4712,31 @@ def _fq_command(qtype, arg):
     if qtype == "port":
         if not re.match(r"^[0-9]{1,5}$", arg) or not (1 <= int(arg) <= 65535):
             raise ValueError("invalid port")
-        return (f"if ss -Hltn 2>/dev/null | awk '{{print $4}}' | grep -qE ':{arg}$'; "
-                f"then printf 'SYSQUERY yes\\n'; else printf 'SYSQUERY \\n'; fi")
+        # ss missing meant an empty pipeline, no match, and a host reported as
+        # listening on nothing -- for every port, forever. net-tools is the
+        # other half of the fleet that has one of the two, so try it before
+        # giving up, and when there is neither, give up out loud.
+        listening = ("awk '{{print $4}}' | grep -qE ':{arg}$'; "
+                     "then printf 'SYSQUERY yes\\n'; else printf 'SYSQUERY \\n'; fi")
+        return (f"if command -v ss >/dev/null 2>&1; then "
+                f"if ss -Hltn 2>/dev/null | " + listening.format(arg=arg) + " "
+                f"elif command -v netstat >/dev/null 2>&1; then "
+                f"if netstat -ltn 2>/dev/null | " + listening.format(arg=arg) + " "
+                f"else echo 'neither ss nor netstat on this host, so listening "
+                f"ports cannot be read' >&2; fi")
     if qtype == "journal":
         # Pattern is single-quoted in the shell; reject a single quote so it
         # can't break out. grep -E metachars are fine inside the quotes.
         if not arg or "'" in arg or len(arg) > 200:
             raise ValueError("invalid pattern")
-        return f"printf 'SYSQUERY %s\\n' \"$(journalctl --no-pager -n 2000 2>/dev/null | grep -icE '{arg}')\""
+        # No journalctl made grep count an empty stream and the host answered
+        # "0" -- a number, about a journal nothing opened, and the number an
+        # operator sweeping a fleet for a fault is most relieved to see.
+        return (f"if command -v journalctl >/dev/null 2>&1; then "
+                f"printf 'SYSQUERY %s\\n' \"$(journalctl --no-pager -n 2000 "
+                f"2>/dev/null | grep -icE '{arg}')\"; "
+                f"else echo 'no journalctl on this host, so its journal cannot "
+                f"be read' >&2; fi")
     if qtype == "filehash":
         if not _FQ_PATH_RE.match(arg):
             raise ValueError("invalid path")
@@ -5055,7 +5314,15 @@ if _FRONTEND_DIST.exists():
         if index.exists():
             prefix = _mount_prefix(request)
             if not prefix:
-                return FileResponse(index)
+                # no-store HERE TOO, not only on the proxied branch below. Every
+                # bundle is content-hashed, so after a rebuild the names in a
+                # cached index.html no longer exist and the page renders an empty
+                # #root -- a blank console. The proxied branch has carried
+                # no-store for a while; reached directly on :8800 this one did
+                # not, so the same update could blank one and not the other. That
+                # asymmetry is exactly what happened to SLEP, whose console had
+                # no such header on any path.
+                return FileResponse(index, headers={"Cache-Control": "no-store"})
             # <base> must precede the first relative URL in the head, and the
             # built index.html uses relative asset paths, so it goes straight
             # after <head>. With it, "./assets/x.js" resolves to

@@ -140,8 +140,13 @@ def page_dir(tmp_path_factory):
     # needs nothing but React, and staging it means this bundle exercises the
     # actual Copy control instead of a stand-in that cannot be wrong.
     (src / "components").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(FRONTEND / "src" / "components" / "CopyButton.jsx",
-                 src / "components" / "CopyButton.jsx")
+    # EVERY component the view imports, staged rather than stubbed: they are
+    # real code and a stub would let a break in one of them pass here. Listed
+    # explicitly, so adding an import to the view without adding it here fails
+    # this bundle with the missing path named -- which is how RowMenu announced
+    # itself.
+    for comp in ("CopyButton.jsx", "RowMenu.jsx"):
+        shutil.copy2(FRONTEND / "src" / "components" / comp, src / "components" / comp)
     (src / "api.js").write_text(
         _STUB_API.replace("__PREVIEW__", json.dumps(_PREVIEW)), encoding="utf-8")
     (src / "confirmDialog.js").write_text(_STUB_CONFIRM, encoding="utf-8")

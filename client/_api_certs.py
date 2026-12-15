@@ -7,9 +7,9 @@ interpolated values, explicit messages for missing tools, real exit codes.
 import re
 import shlex
 
-_HOSTPORT_RE = re.compile(r"^[A-Za-z0-9.\-]+$")
+_HOSTPORT_RE = re.compile(r"^[A-Za-z0-9.\-]+\Z")
 # Subject CN / O etc: letters, digits, spaces, and a few punctuation marks.
-_SUBJECT_RE = re.compile(r"^[\w .,'\-]+$")
+_SUBJECT_RE = re.compile(r"^[\w .,'\-]+\Z")
 
 
 def _need_openssl() -> str:

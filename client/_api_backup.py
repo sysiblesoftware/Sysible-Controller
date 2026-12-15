@@ -7,7 +7,7 @@ can colour the result success/failure.
 import re
 import shlex
 
-_CRON_RE = re.compile(r"^[\d*/,\- ]+$")
+_CRON_RE = re.compile(r"^[\d*/,\- ]+\Z")
 
 # Control characters (incl. newline, CR, NUL) never appear in a legitimate path.
 # Rejecting them is what keeps an embedded newline from breaking out of the

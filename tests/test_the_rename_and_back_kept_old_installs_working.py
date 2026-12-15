@@ -111,7 +111,14 @@ def test_the_controller_reads_the_restore_digest(monkeypatch):
         return m.restore_payload("h1", 1)[0]
 
     got = _payload({"X-Flashback-Path": "/etc/hosts", "X-Flashback-Sha256": "abc"})
+    # EXACT equality, deliberately: a Flashback with no mode to report sends no
+    # header, and this meta must stay identical to what it was before the mode
+    # existed. An added key with an empty value would have broken every caller
+    # that compares the shape -- which is how this assertion earned its keep.
     assert got == {"path": "/etc/hosts", "sha256": "abc"}
+    got = _payload({"X-Flashback-Path": "/etc/hosts", "X-Flashback-Sha256": "abc",
+                    "X-Flashback-Mode": "0600"})
+    assert got == {"path": "/etc/hosts", "sha256": "abc", "mode": "0600"}
 
     # A rename-era service sent both; the one we read is present either way.
     both = _payload({"X-Flashback-Path": "/etc/hosts", "X-Flashback-Sha256": "abc",

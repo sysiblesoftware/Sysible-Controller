@@ -80,10 +80,47 @@ def valid_api_key(x_api_key: str) -> bool:
     return bool(x_api_key) and secrets.compare_digest(x_api_key, _API_KEY)
 
 
-def require_api_key(x_api_key: str = Header(default=None, alias="X-API-Key")):
-    """FastAPI dependency - raise 401 unless a valid admin API key is presented."""
+def service_account_for(x_api_key: str):
+    """The service account a presented key belongs to, or None.
 
-    if not valid_api_key(x_api_key):
+    db is imported lazily for the same reason require_superuser does it: db has
+    no dependency on auth, and importing it at module load would couple the two.
+    A database that cannot be read must not lock out the machine key, so any
+    failure here is None and the caller falls back to the key comparison.
+    """
+    if not x_api_key:
+        return None
+    try:
+        from backend.db import resolve_service_account
+        return resolve_service_account(x_api_key)
+    except Exception:    # noqa: BLE001 - never let a DB problem break auth entirely
+        return None
+
+
+def api_caller(x_api_key: str):
+    """WHO is calling, as a label for the audit log, or None if nobody valid.
+
+    Either credential authenticates: the machine key in
+    /opt/sysible/api_key.txt, or a named service account. Both are checked here
+    so every gate agrees about what counts -- a second gate that only knew about
+    the machine key would accept a service account on one route and 401 it on the
+    next, which is worse than not having them.
+
+    The machine key is checked FIRST and without touching the database: it is the
+    install-time credential and has to keep working when the DB is unavailable,
+    which is exactly when someone is trying to use the API to find out why.
+    """
+    if valid_api_key(x_api_key):
+        return "api key"
+    acct = service_account_for(x_api_key)
+    return f"service:{acct['name']}" if acct else None
+
+
+def require_api_key(x_api_key: str = Header(default=None, alias="X-API-Key")):
+    """FastAPI dependency - raise 401 unless a valid API credential is presented:
+    the machine API key, or an enabled named service account."""
+
+    if not api_caller(x_api_key):
         raise HTTPException(status_code=401, detail="Missing or invalid API key")
 
 

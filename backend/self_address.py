@@ -223,10 +223,13 @@ def heal(db, tls, config: dict, candidate: str) -> dict:
     old = config.get("ip") or ""
     note = ""
     try:
-        if tls is not None and tls.current_is_self_signed():
+        if tls is not None and tls.current_is_ours_to_reissue():
             hostnames = [h for h in ("localhost",) if h]
-            tls.regenerate_self_signed(hostnames=hostnames, ips=[candidate])
-            note = "self-signed certificate reissued for " + candidate
+            tls.reissue_server_cert(hostnames=hostnames, ips=[candidate])
+            # Not "self-signed" any more: it is signed by this controller's local
+            # CA, and the fleet's pins survive it. Saying self-signed here would
+            # tell the operator to go and re-pin four hosts for nothing.
+            note = "certificate reissued for " + candidate
         elif tls is not None:
             # An operator-installed certificate is never silently replaced — we
             # cannot mint one they would trust. Heal the address and say plainly
@@ -234,7 +237,11 @@ def heal(db, tls, config: dict, candidate: str) -> dict:
             note = ("the installed certificate still names the old address — "
                     "reissue it for " + candidate)
     except Exception as exc:  # noqa: BLE001
-        return {"healed": False, "old": old, "new": candidate,
+        # `blocked` separates "tried and could not" from "did not try". Both
+        # come back healed=False, and the console must not render a controller
+        # that is now stuck on a dead address in the same quiet grey as one
+        # whose operator switched self-repair off on purpose.
+        return {"healed": False, "blocked": True, "old": old, "new": candidate,
                 "note": f"left the address alone: could not reissue TLS ({exc})"}
 
     db.set_controller_config(config.get("hostname") or "", candidate, "ip",

@@ -44,6 +44,13 @@ def _seed_state(base):
     (roots["cert"] / "server.crt").write_text("CERTDATA")
     (roots["cert"] / "server.key").write_text("KEYDATA")
     os.chmod(roots["cert"] / "server.key", 0o600)
+    # THE LOCAL CA. Agents pin this, not server.crt, so it is the file that
+    # decides whether a restored controller can go on issuing certificates the
+    # existing fleet accepts.
+    (roots["cert"] / "ca.crt").write_text("CA-CERTDATA")
+    (roots["cert"] / "ca.key").write_text("CA-KEYDATA")
+    os.chmod(roots["cert"] / "ca.key", 0o600)
+    (roots["cert"] / "trust.crt").write_text("CA-CERTDATA")
     (roots["run"] / "controller_secret.key").write_text("MASTER-VAULT-KEY")
     os.chmod(roots["run"] / "controller_secret.key", 0o600)
     return roots
@@ -81,11 +88,20 @@ def test_backup_restore_roundtrip(tmp_path):
     assert (roots2["data"] / "api_key.txt").read_text() == "KEY123"
     assert (roots2["data"] / "remote_keys" / "h1.pem").read_text() == "PRIVATE-KEY-BYTES"
     assert (roots2["cert"] / "server.key").read_text() == "KEYDATA"
+    # The CA has to come back, or the restored controller serves fine and can
+    # never reissue: tls_manager refuses to mint a new CA over the one the fleet
+    # is pinned to, which is correct and unrecoverable from an archive missing
+    # this. _COMPONENTS is an ALLOWLIST, so omitting it was silent.
+    assert (roots2["cert"] / "ca.crt").read_text() == "CA-CERTDATA"
+    assert (roots2["cert"] / "ca.key").read_text() == "CA-KEYDATA"
+    assert (roots2["cert"] / "trust.crt").read_text() == "CA-CERTDATA"
     assert (roots2["run"] / "controller_secret.key").read_text() == "MASTER-VAULT-KEY"
 
     # Secret files keep 0600 after restore.
     assert oct((roots2["run"] / "controller_secret.key").stat().st_mode & 0o777) == "0o600"
     assert oct((roots2["cert"] / "server.key").stat().st_mode & 0o777) == "0o600"
+    assert oct((roots2["cert"] / "ca.key").stat().st_mode & 0o777) == "0o600", \
+        "the CA key is the fleet's trust root; it is not world-readable"
 
 
 def test_restore_refuses_existing_db_without_force(tmp_path):
@@ -157,17 +173,24 @@ def test_sanitized_export_omits_key_material_keeps_data(tmp_path):
     cert_paths = {e["path"] for e in m["components"].get("cert", [])}
     assert "hosts.json" in data_paths
     assert "server.crt" in cert_paths
+    assert "ca.crt" in cert_paths                           # the public anchor travels
     assert "run" not in m["components"]                     # vault + session keys
     assert "server.key" not in cert_paths                   # TLS private key
+    assert "ca.key" not in cert_paths, \
+        "a sanitized export must not carry the fleet's trust root off the box"
     assert "api_key.txt" not in data_paths                  # bootstrap key
     assert not any(p.startswith("remote_keys") for p in data_paths)  # per-host SSH keys
 
     assert "run/controller_secret.key" in m["omitted"]
     assert "cert/server.key" in m["omitted"]
+    assert "cert/ca.key" in m["omitted"]
     assert "data/api_key.txt" in m["omitted"]
     labels = backup_lib.omitted_labels(m)
     assert any("vault master key" in l for l in labels)
     assert any("TLS private key" in l for l in labels)
+    assert any("local CA private key" in l for l in labels), \
+        "an operator importing this must be told the CA key is not in it"
+    assert any("never reissue" in l for l in labels), "and what that costs them"
     assert any("bootstrap" in l for l in labels)
 
     # A sanitized bundle still restores cleanly — only the secret files are absent.

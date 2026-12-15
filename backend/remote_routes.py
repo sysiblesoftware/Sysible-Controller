@@ -53,6 +53,7 @@ from backend.auth import require_superuser
 from backend.models.remote_models import (
     AddHostRequest,
     EnrollSSHRequest,
+    RepairTrustRequest,
     ExecRequest,
     TerminalResizeRequest,
     TerminalWriteRequest,
@@ -910,7 +911,8 @@ def download_agent_bundle(environment: str = ""):
     real, existing environment (an unknown value is ignored → the host stays
     unassigned rather than spawning a phantom group off a typo)."""
     from backend.db import get_controller_config, list_environments
-    from backend.agent_bundle import mint_agent_bundle, bundle_addresses
+    from backend.agent_bundle import (mint_agent_bundle, bundle_addresses,
+                                      cert_uncovered_addresses, _trust_cert_path)
     config = get_controller_config()
     addresses = bundle_addresses(config)
     if not addresses:
@@ -918,6 +920,44 @@ def download_agent_bundle(environment: str = ""):
             status_code=409,
             detail="The controller has no configured address, so an agent bundle "
                    "can't be built. Set one in Controller Configuration first.")
+    # THE PIN MUST AUTHENTICATE THE ADDRESS THE BUNDLE BAKES IN.
+    #
+    # They are decided in two different places: the self-signed cert comes from
+    # docker/entrypoint.sh, which can only see localhost, the container hostname
+    # and the container's own docker-bridge IPs, and the address comes from
+    # Controller Configuration, which is the HOST's address and is never one of
+    # those. Nothing compared them, so a bundle could carry an address its own
+    # pinned certificate cannot authenticate -- and the agent, which pins by
+    # design, installs cleanly and then fails the TLS name check for ever.
+    #
+    # Reported as 0/4 enrolled, four times, on four distributions. Refused here,
+    # with the remedy, rather than discovered one crash-looping VM at a time.
+    # CHECKED AGAINST THE LEAF, not the trust anchor.
+    #
+    # It used to read the anchor, which was correct only while the anchor WAS the
+    # leaf. Since the local CA, the anchor is the CA certificate -- which carries
+    # no SAN at all -- and cert_uncovered_addresses deliberately returns [] for a
+    # certificate it cannot read a SAN from ("a check that cannot run must not
+    # become a refusal"). So this gate did not start refusing everything; it
+    # silently stopped checking, which is worse: the 0/4 enrolment it exists to
+    # prevent would have come back with the guard still apparently in place.
+    #
+    # What an agent name-checks is the certificate the controller PRESENTS. The
+    # anchor's job is to vouch for it, and cert_health's check 3 tests that.
+    from backend import tls_manager as _tls
+    _leaf = _tls.CERT_FILE if _tls.CERT_FILE.exists() else _trust_cert_path()
+    _uncovered = cert_uncovered_addresses(_leaf, addresses) if _leaf else []
+    if _uncovered:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The controller's TLS certificate does not cover "
+                + ", ".join(_uncovered)
+                + ", which is the address this bundle would tell the agent to "
+                "call. The agent verifies against that pinned certificate, so it "
+                "would install and then never register. Regenerate the "
+                "certificate for that address (Settings -> Regenerate "
+                "certificate) and enrol again."))
     env = (environment or "").strip()
     if env:
         known = {(e.get("name") if isinstance(e, dict) else e) for e in list_environments()}
@@ -1251,6 +1291,218 @@ def _log_enrollment(request, body, outcome, detail):
                      note, f"ssh {getattr(body, 'username', '?')}@{target}")
     except Exception as exc:                                  # noqa: BLE001
         print(f"[controller] could not log the enrollment attempt: {exc}")
+
+
+# How long one host gets. Short: this is a file copy and a service restart, and
+# a fleet-wide button must not be held up for minutes by one wedged box.
+_REPAIR_TIMEOUT_S = 90
+
+
+def _agent_pin_path() -> str:
+    """Where the agent reads its pinned anchor, taken from the module that
+    INSTALLS it rather than written out again here.
+
+    Two modules each keeping their own copy of one path is the exact fault that
+    made a containerised controller ship the wrong trust anchor for months, so
+    this one is imported."""
+    from backend.agent_bundle import _CERT_INSTALL_PATH
+    return _CERT_INSTALL_PATH
+
+
+def _repair_one(target: str, body: RepairTrustRequest, anchor: bytes,
+                controller_url: str) -> dict:
+    """Push the trust anchor to one host, restart its agent, and PROVE it worked.
+
+    The proof is the point. Writing a file and restarting a service tells you
+    the file was written and the service restarted -- which is exactly what was
+    reported as done, several times, while the fleet stayed down. So the last
+    step asks OpenSSL, on the host, whether the anchor it now holds actually
+    verifies the controller it is about to dial. That is the question the
+    operator has.
+    """
+    import secrets
+
+    out = {"host": target, "ok": False, "stage": "connect", "detail": ""}
+    client = None
+    try:
+        client = _new_ssh_client()
+        _ssh_connect(client, target, proxy=body.relay,
+                     username=body.username, password=body.password,
+                     timeout=20, allow_agent=False, look_for_keys=False)
+    except Exception as exc:                                   # noqa: BLE001
+        out["detail"] = f"could not connect: {exc}"
+        if client is not None:
+            try: client.close()
+            except Exception: pass
+        return out
+
+    try:
+        # Staged in /tmp then moved with install(1): a half-written anchor at the
+        # pinned path would take the agent down rather than fix it, and this file
+        # is the one thing standing between the agent and the controller.
+        out["stage"] = "copy"
+        tmp = f"/tmp/.sysible-trust-{secrets.token_hex(8)}.crt"
+        try:
+            sftp = client.open_sftp()
+        except Exception as exc:                               # noqa: BLE001
+            out["detail"] = f"SFTP is not available: {exc}"
+            return out
+        try:
+            with sftp.file(tmp, "wb") as fh:
+                fh.write(anchor)
+            sftp.chmod(tmp, 0o600)
+        finally:
+            try: sftp.close()
+            except Exception: pass
+
+        q_tmp = shlex.quote(tmp)
+        q_pin = shlex.quote(_agent_pin_path())
+        q_url = shlex.quote(controller_url)
+        steps = [
+            # Refuse to install anything that is not a certificate. The same
+            # mistake by hand -- a failed download writing an error body over the
+            # anchor -- is what made one host's failure unreadable.
+            f"grep -q 'BEGIN CERTIFICATE' {q_tmp}",
+            f"install -D -m 0644 {q_tmp} {q_pin}",
+        ]
+        if body.restart_agent:
+            steps.append("systemctl restart sysible-agent")
+        # THE PROOF: does the anchor now on disk verify the controller on the
+        # wire, from this host? -verify_return_error turns a verification failure
+        # into a non-zero exit instead of a line in the middle of the output.
+        steps.append(
+            f"openssl s_client -connect {q_url} -CAfile {q_pin} "
+            f"-verify_return_error -brief </dev/null"
+        )
+        run = " && ".join(steps) + f"; rc=$?; rm -f {q_tmp}; exit $rc"
+        needs_sudo = (body.username or "").strip() != "root"
+        if needs_sudo:
+            run = f"sudo -S -p '' bash -lc {shlex.quote(run)}"
+
+        out["stage"] = "install"
+        stdin, stdout, stderr = client.exec_command(run, timeout=_REPAIR_TIMEOUT_S)
+        if needs_sudo:
+            stdin.write((body.password or "") + "\n")
+            stdin.flush()
+        text = (stdout.read().decode(errors="replace")
+                + stderr.read().decode(errors="replace"))
+        rc = stdout.channel.recv_exit_status()
+        tail = "\n".join([ln for ln in text.splitlines() if ln.strip()][-8:])
+        if rc == 0:
+            out.update(ok=True, stage="verified",
+                       detail="anchor installed and verified against the controller"
+                              + (", agent restarted" if body.restart_agent else ""))
+        else:
+            out["detail"] = f"exited {rc}: {tail or '(no output)'}"
+        return out
+    except Exception as exc:                                   # noqa: BLE001
+        out["detail"] = f"{out['stage']} failed: {exc}"
+        return out
+    finally:
+        try: client.close()
+        except Exception: pass
+
+
+@router.post("/repair-trust", dependencies=[Depends(require_superuser)])
+def repair_trust(body: RepairTrustRequest):
+    """Put every stranded agent back on the air from one set of credentials.
+
+    Asked for as "1 button click with creds to get everything back online",
+    after a certificate rotation left a fleet unable to verify the controller and
+    the only cure on offer was copying a file onto each host by hand.
+
+    IT REFUSES BEFORE IT FANS OUT when the controller's own certificate cannot
+    be verified at the address agents are told to dial. That check is the whole
+    lesson of the incident this was built for: a containerised controller issues
+    its certificate from the container's hostname and bridge IP, agents dial the
+    Docker host's address, and no trust anchor on earth bridges that gap.
+    Pushing one to forty hosts would have reported forty successes and changed
+    nothing. Better to decline and name the fix.
+    """
+    from backend import cert_health, db, tls_manager
+    from backend.agent_bundle import resolve_controller_addresses
+    from backend.db import get_controller_config
+
+    try:
+        anchor = tls_manager.trust_bundle_bytes()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if b"BEGIN CERTIFICATE" not in anchor:
+        raise HTTPException(
+            status_code=500,
+            detail="This controller's own trust anchor is not a PEM certificate. "
+                   "Regenerate it from Settings -> TLS before pushing it anywhere.")
+
+    cfg = get_controller_config()
+
+    # THE PRE-FLIGHT, and it is cert_health's answer rather than a second
+    # opinion. Its `problems` list is empty only when nothing stops a TLS
+    # handshake anywhere in the fleet, and it checks things a comparison against
+    # the saved address cannot: the certificate UVICORN IS SERVING against the
+    # one on disk (a reissue whose restart never happened leaves those
+    # disagreeing, invisible to any file-based check), the trust anchor against
+    # the certificate it is meant to anchor, and expiry.
+    #
+    # Computing this here a second time is exactly the drift cert_health's own
+    # docstring warns about -- "a checker that computed the set a second time
+    # would be free to drift from the thing that actually issues the cert, and
+    # then confidently clear a cert the next regenerate would change". A first
+    # draft of this route did precisely that, with its own SAN comparison.
+    health = cert_health.report(cfg)
+    problems = health.get("problems") or []
+    if problems:
+        lines = "; ".join(f"{p.get('code')}: {p.get('detail')}" for p in problems)
+        raise HTTPException(
+            status_code=409,
+            detail=("This controller's own TLS identity is not usable by the "
+                    f"fleet, so pushing its trust anchor to every host would "
+                    f"change nothing. {lines} Run `sysiblectl certs --fix` (or "
+                    f"Settings -> TLS -> Regenerate) first, then repair the "
+                    f"agents."))
+
+    addresses = list(resolve_controller_addresses(cfg))
+    advertised = addresses[0] if addresses else ""
+    san = (health.get("san_dns") or []) + (health.get("san_ips") or [])
+    port = cfg.get("port") or 9000
+    controller_url = f"{advertised}:{port}"
+
+    roster = [a for a in db.list_agents() if not a.get("revoked")]
+    wanted = {h.strip().lower() for h in (body.hosts or []) if h.strip()}
+    if wanted:
+        roster = [a for a in roster
+                  if str(a.get("host_id", "")).lower() in wanted
+                  or str(a.get("hostname", "")).lower() in wanted]
+        if not roster:
+            raise HTTPException(status_code=404,
+                                detail="None of the named hosts are enrolled agents.")
+    if not roster:
+        raise HTTPException(
+            status_code=400,
+            detail="There are no enrolled agents to repair. Enroll a host first.")
+
+    results = []
+    for agent in roster:
+        # The address the controller already knows for this host; its name is the
+        # fallback, resolved the way everything else here resolves one.
+        target = (agent.get("ip") or "").strip() or (agent.get("hostname") or "").strip()
+        if not target:
+            results.append({"host": agent.get("hostname") or agent.get("host_id"),
+                            "ok": False, "stage": "resolve",
+                            "detail": "no address or name on record for this agent"})
+            continue
+        r = _repair_one(target, body, anchor, controller_url)
+        r["hostname"] = agent.get("hostname")
+        results.append(r)
+
+    repaired = [r for r in results if r["ok"]]
+    return {
+        "controller": controller_url,
+        "certificate_covers": san,
+        "attempted": len(results),
+        "repaired": len(repaired),
+        "failed": len(results) - len(repaired),
+        "results": results,
+    }
 
 
 @router.post("/enroll-ssh", dependencies=[Depends(require_superuser)])
@@ -2011,6 +2263,65 @@ def _check_terminal_owner(session_id, request):
 def pty_is_session(session_id):
     with _PTY_LOCK:
         return session_id in _PTY
+
+
+# ---------------------------------------------------------------------------
+# LIVE TASK OUTPUT. What a command has printed so far, while it still runs.
+#
+# Beside the PTY buffers because it is the same kind of thing: ephemeral state
+# streamed outbound by the agent, meaningful for seconds, and replaced by an
+# authoritative record (there, the session ending; here, the task result) that
+# IS stored. Losing all of it on a restart costs a tail nobody can act on any
+# more, which is why none of it goes near the database.
+# ---------------------------------------------------------------------------
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS = {}       # task_id -> {host_id, stdout, stderr, ts}
+# Bounded two ways, because both are reachable: a fleet-wide install puts one
+# entry per host in here at once, and nothing deletes an entry whose agent died
+# mid-command without ever reporting a result.
+_PROGRESS_MAX_TASKS = int(os.getenv("SYSIBLE_MAX_PROGRESS_TASKS", "500"))
+_PROGRESS_TTL = float(os.getenv("SYSIBLE_PROGRESS_TTL", "3600"))
+
+
+def task_progress_push(task_id, host_id, stdout, stderr):
+    """Replace this task's tail. REPLACE, not append: the agent sends the last
+    N characters of each stream every couple of seconds, so the newest report
+    is the whole truth and a re-run under sudo overwrites its own probe."""
+    now = time.time()
+    with _PROGRESS_LOCK:
+        _PROGRESS[int(task_id)] = {"host_id": host_id, "stdout": stdout or "",
+                                   "stderr": stderr or "", "ts": now}
+        if len(_PROGRESS) > _PROGRESS_MAX_TASKS:
+            for tid, v in sorted(_PROGRESS.items(), key=lambda kv: kv[1]["ts"]):
+                if len(_PROGRESS) <= _PROGRESS_MAX_TASKS:
+                    break
+                _PROGRESS.pop(tid, None)
+
+
+def task_progress_read(task_id, host_id=None):
+    """The tail, or None when there is none for this task.
+
+    A STALE ENTRY IS NO ENTRY. An agent that was killed mid-command never sends
+    a result, so its last tail would otherwise sit here reading as live for as
+    long as the controller runs -- a console showing an install still going an
+    hour after the machine rebooted.
+    """
+    with _PROGRESS_LOCK:
+        got = _PROGRESS.get(int(task_id))
+        if not got:
+            return None
+        if host_id is not None and got["host_id"] != host_id:
+            return None
+        if time.time() - got["ts"] > _PROGRESS_TTL:
+            _PROGRESS.pop(int(task_id), None)
+            return None
+        return dict(got)
+
+
+def task_progress_done(task_id):
+    """Drop a finished task's tail -- the result supersedes it."""
+    with _PROGRESS_LOCK:
+        _PROGRESS.pop(int(task_id), None)
 
 
 def pty_push_output(session_id, host_id, data, ended=False):

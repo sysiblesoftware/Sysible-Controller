@@ -280,8 +280,8 @@ def cmd_delete_timer(name: str, delete_service: bool = True) -> str:
 # ---------------------------------------------------------
 _SYSIBLE_ENV_FILE = "/etc/profile.d/sysible-env.sh"
 _SYSIBLE_ALIAS_FILE = "/etc/profile.d/sysible-aliases.sh"
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_ALIAS_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+_ALIAS_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\Z")
 
 
 def _validate_env_key(name: str) -> str:
@@ -399,7 +399,7 @@ def _pkg_quote_list(text: str) -> str:
     return " ".join(out)
 
 
-_SAFE_REPO_ALIAS_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SAFE_REPO_ALIAS_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
 
 
 def _validate_repo_alias(alias: str) -> str:
@@ -676,7 +676,7 @@ def cmd_list_installed_packages() -> str:
 # That set covers every real value ("9", "9.4", "40", "15.6", "noble") and
 # excludes spaces and every shell metacharacter, so `target` can never inject
 # shell. Anything else is rejected before it reaches a command string.
-_RELEASE_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_RELEASE_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
 
 
 def _validate_release_target(target: str) -> str:

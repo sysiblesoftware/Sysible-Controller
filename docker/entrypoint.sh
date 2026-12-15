@@ -11,45 +11,61 @@ DATA="${SYSIBLE_DATA_DIR:-/data}"
 CERT_DIR="${SYSIBLE_CERT_DIR:-$DATA/certs}"
 RUN_DIR="${SYSIBLE_RUN_DIR:-$DATA/run}"
 PORTAL_DIR="${SYSIBLE_PORTAL_FILES_DIR:-$DATA/portal_files}"
-CERT_FILE="$CERT_DIR/server.crt"
-KEY_FILE="$CERT_DIR/server.key"
-TRUST_FILE="$CERT_DIR/trust.crt"
+# No CERT_FILE/KEY_FILE/TRUST_FILE here any more: backend/tls_manager.py owns
+# those paths, and a second copy of them in shell is how the SAN drifted.
 
 log() { echo "[sysible-entrypoint] $*"; }
 
 # 1) Persistent directory layout on the volume.
 mkdir -p "$CERT_DIR" "$RUN_DIR" "$PORTAL_DIR/uploads" "$PORTAL_DIR/downloads"
 
-# 2) Self-signed TLS certificate (only if absent — never rotate a pinned cert).
-#    SAN covers localhost + the container hostname, plus any public DNS/IPs the
-#    operator lists in SYSIBLE_CONTROLLER_HOSTNAMES (comma-separated) so agents
-#    reaching the controller by its host address pass verification. More can be
-#    added later from the web console (Settings -> Regenerate certificate).
-if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
-  log "generating self-signed TLS certificate..."
-  SAN="DNS:localhost,IP:127.0.0.1,DNS:$(hostname)"
-  # container's own IP(s)
-  for ip in $(hostname -i 2>/dev/null || true); do
-    case "$ip" in *:*) SAN="$SAN,IP:$ip";; *.*) SAN="$SAN,IP:$ip";; esac
-  done
-  # operator-supplied public hostnames / IPs
-  if [[ -n "${SYSIBLE_CONTROLLER_HOSTNAMES:-}" ]]; then
-    IFS=',' read -ra _extra <<< "$SYSIBLE_CONTROLLER_HOSTNAMES"
-    for h in "${_extra[@]}"; do
-      h="$(echo "$h" | xargs)"; [[ -z "$h" ]] && continue
-      if [[ "$h" =~ ^[0-9.]+$ || "$h" == *:* ]]; then SAN="$SAN,IP:$h"; else SAN="$SAN,DNS:$h"; fi
-    done
+# 2) TLS identity (only if absent — never rotate a pinned cert).
+#
+#    Minted by Python, NOT by openssl here, so the SAN is decided in exactly one
+#    place. This block used to build `subjectAltName=...` in shell while every
+#    later reissue built it in Python from required_cert_addresses(). Two lists,
+#    maintained separately, and they drifted: the shell one did not carry the
+#    compose service alias `controller`, which is the name co-located apps dial
+#    (SYSIBLE_CONNECT_CONTROLLER_URL defaults to https://controller:9000). The
+#    result was
+#
+#      certificate verify failed: Hostname mismatch, certificate is not valid
+#      for 'controller'
+#
+#    so Sysible Connect could not import the fleet from the controller beside
+#    it, reported as hosts showing in the Controller and never in Connect. It
+#    looked like an auth fault for days because every probe used `curl -k`,
+#    which skips precisely the check that was failing.
+#
+#    bootstrap_first_cert() creates a local CA and signs the server certificate
+#    with it, so trust.crt is the CA. Agents pin the CA, and reissuing the
+#    server certificate later -- for a new address, or on expiry -- no longer
+#    invalidates a single agent's pin. That used to be a fleet-wide outage by
+#    design, and it stranded a four-host fleet.
+#
+#    SYSIBLE_CONTROLLER_HOSTNAMES (comma-separated) adds public DNS names or IPs
+#    the controller is reached by from outside the stack. More can be added
+#    later from the web console (Settings -> Regenerate certificate).
+if python3 -c '
+import os, sys
+sys.path.insert(0, "/app")
+from backend import tls_manager
+extra = [h.strip() for h in os.getenv("SYSIBLE_CONTROLLER_HOSTNAMES", "").split(",") if h.strip()]
+made = tls_manager.bootstrap_first_cert(extra_hosts=extra)
+print("issued" if made else "present")
+' > /tmp/.sysible-tls-state 2>/tmp/.sysible-tls-err; then
+  if [[ "$(cat /tmp/.sysible-tls-state)" == "issued" ]]; then
+    log "issued a local CA and a server certificate signed by it."
+    log "  agents pin the CA, so a later reissue does not require re-pinning them."
+  else
+    log "TLS certificate already present — leaving it in place."
   fi
-  log "certificate SAN: $SAN"
-  openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout "$KEY_FILE" -out "$CERT_FILE" -days 3650 \
-    -subj "/CN=sysible-controller" -addext "subjectAltName=$SAN"
-  chmod 600 "$KEY_FILE"; chmod 644 "$CERT_FILE"
 else
-  log "TLS certificate already present — leaving it in place."
+  log "FATAL: could not create the TLS identity:"
+  sed 's/^/  /' /tmp/.sysible-tls-err >&2
+  exit 1
 fi
-# trust anchor for agent pinning (self-signed leaf is its own anchor).
-[[ -f "$CERT_FILE" && ! -f "$TRUST_FILE" ]] && { cp -f "$CERT_FILE" "$TRUST_FILE"; chmod 644 "$TRUST_FILE"; }
+rm -f /tmp/.sysible-tls-state /tmp/.sysible-tls-err
 
 # 3) API key (backend <-> BFF/CLI). Honors SYSIBLE_API_KEY if set; else file.
 python3 -c "from backend.auth import get_or_create_api_key; get_or_create_api_key()" \

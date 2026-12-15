@@ -71,6 +71,11 @@ const NAV = [
   // tab (not a view switch, not a download); available to every role.
   { key: "docs", label: "Documentation", icon: "book", su: false, aud: true,
     group: "Reference", external: apiUrl("/api/docs/view") },
+  // The quickstart shipped beside the manual and nothing linked it: it was
+  // reachable only by typing ?which=quickstart, so in practice it did not
+  // exist for anyone using the console.
+  { key: "quickstart", label: "Quick start", icon: "book", su: false, aud: true,
+    group: "Reference", external: apiUrl("/api/docs/view?which=quickstart") },
 ];
 
 // A heading only when the items under it survived the role filter. An auditor

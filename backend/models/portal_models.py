@@ -7,7 +7,7 @@ from pydantic import BaseModel, field_validator
 # charset — never arbitrary text. This blocks every shell metacharacter ($ ` ' " ; | & <
 # > ( ) space newline …) at ingest, so a crafted username can never reach a command
 # builder. Letters/digits plus . _ @ - (no leading '-'), 1–64 chars.
-_ADMIN_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._@-]*$")
+_ADMIN_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._@-]*\Z")
 
 
 def _validate_admin_name(v: str) -> str:
@@ -24,7 +24,7 @@ def _validate_admin_name(v: str) -> str:
 # with a quote/paren/newline would break out of that Python string literal and
 # inject code that runs as root on every enrolled host, so constrain it to a
 # plain host address at ingest — same charset the agent-facing models enforce.
-_CTRL_ADDR_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._:-]*)?$")
+_CTRL_ADDR_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._:-]*)?\Z")
 
 
 class SetControllerConfigRequest(BaseModel):

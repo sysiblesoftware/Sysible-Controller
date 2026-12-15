@@ -12,7 +12,7 @@ for moving a controller to a new host or reinstalling.
 |---|---|---|
 | **Database** | `backend/sysible.db` (SQLite, via the online backup API) | agents, admins, tokens, activity log, approvals — the entire control-plane state |
 | **Data dir** (`SYSIBLE_DATA_DIR`) | `api_key.txt`, `hosts.json`, `remote_keys/` | install API key + SSH host inventory + per-host SSH private keys |
-| **Cert dir** (`SYSIBLE_CERT_DIR`) | `server.crt`, `server.key`, `trust.crt` | the controller's **TLS identity** — restoring it keeps pinned agents verifying the same cert |
+| **Cert dir** (`SYSIBLE_CERT_DIR`) | `ca.crt`, **`ca.key`**, `server.crt`, `server.key`, `trust.crt` | the controller's **TLS identity**. `ca.key` is the one that matters: agents pin the CA, so restoring it keeps the whole fleet verifying. Restore `ca.crt` **without** its key and the controller refuses to reissue rather than minting a new CA over the one the fleet trusts — recoverable, but only by re-pinning every agent |
 | **Run dir** (`SYSIBLE_RUN_DIR`) | `controller_secret.key`, `webgui.secret`, `webgui_sudo.key` | the **secret-vault master key** + session-signing keys — **without the master key, the encrypted secrets in the DB are unrecoverable** |
 
 The DB is copied with SQLite's **online backup API**, which is transactionally

@@ -481,6 +481,48 @@ label.field > span { display: block; margin-bottom: 4px; color: var(--text-dim);
 .main-scroll { flex: 1; min-height: 0; overflow-y: auto;
   padding: 22px var(--gutter) 32px; }
 
+/* ---------- Short screens: ONE scrollbar, the window's ---------- */
+/* The shell is an app-shell: everything is locked to the viewport (html/body/
+   #root at height:100%, .shell and .main at 100%) and .main-scroll is the only
+   scroller. That works while the viewport is tall enough to hold the rail.
+   It is not, below roughly 820px.
+   WHAT BREAKS. The rail had no overflow of its own, so its footer -- the theme
+   toggle, Sudo Password and LOG OUT -- simply hung past the bottom of a
+   100%-tall box with no way to reach it. Measured at 1640x660: the rail
+   overflows by 142px and Log Out sits exactly that far below the viewport.
+   Worse, that overflow makes the DOCUMENT taller than the shell, so the window
+   grows a scrollbar of its own: scrolling it moves the rail while .main-scroll
+   keeps the content, and the pane's bottom edge ends up below the window with
+   its last row cut in half. Two scrollbars, neither of which scrolls the thing
+   you are looking at. Reported as "the controller windows and banners are
+   broken on smaller screens. It should be scrollable from the whole window".
+   So below the breakpoint the viewport lock is released and the page scrolls as
+   one ordinary document: the rail becomes sticky and scrolls itself only if it
+   is taller than the screen, and .main-scroll stops being a scroller and simply
+   flows. Above the breakpoint nothing changes at all -- the desktop layout this
+   was designed for is untouched. */
+.rail { overflow-y: auto; }   /* unconditional: an unreachable Log Out is a bug at any size */
+
+@media (max-height: 820px), (max-width: 900px) {
+  html, body, #root { height: auto; min-height: 100%; }
+  .shell { height: auto; min-height: 100vh; align-items: stretch; }
+  .rail { position: sticky; top: 0; align-self: flex-start;
+          max-height: 100vh; overflow-y: auto; }
+  .main { height: auto; min-height: 100vh; }
+  /* Not a scroller any more -- the document is. flex:none so it takes its
+     content's height instead of being squeezed into the leftover. */
+  .main-scroll { flex: none; min-height: 0; overflow-y: visible; }
+  /* The title bar stays put while the page moves under it, which is the one
+     piece of the app-shell feel worth keeping at this size. */
+  .main-top { position: sticky; top: 0; z-index: 3; background: var(--bg); }
+  /* Panels sized against the viewport collapse to nothing on a short screen --
+     calc(100vh - 230px) is 430px at 660px tall, and less than that once a
+     banner is open. Let them be as tall as their content and let the window
+     scroll instead. */
+  .he-2col .he-hosts, .d3l-compare, .d3l-col, .d3l-inspect { max-height: none; }
+  .tool-flex { height: auto; min-height: 320px; }
+}
+
 /* ---------- Fleet overview (dashboard home) ---------- */
 /* auto-fit, not repeat(4): the strip holds five cards now, and a fixed four
    columns left the fifth alone on a row of its own — a full-width card for one

@@ -273,3 +273,39 @@ def link_stock_tools(bindir, names=STOCK_TOOLS):
         os.symlink(real, dest)
         linked.append(name)
     return linked
+
+
+def drain_updates_sweeps(timeout: float = 30.0) -> None:
+    """Wait for every background patch sweep to finish.
+
+    WHY A TEST HAS TO CALL THIS. The patch refresher is a real thread, and it
+    does its work under `_UPDATES_LOCK`. A test whose sweep stub sleeps for
+    three seconds holds that lock for three seconds, so a sweep kicked by the
+    NEXT test is still queued on it when that test ends -- and `work()` reads
+    `_updates_sweep` off the module when the thread finally runs, not when it
+    was started. The queued thread therefore calls a LATER test's stub, with
+    its own arguments.
+
+    That is exactly how `test_a_live_rescan_refreshes_metadata_in_the_background`
+    came to see a `live=False` call it never made: the request under test passed
+    `live=True` correctly and an older thread reached the stub first.
+
+    Call it while the stubs are still installed -- from a fixture that requested
+    `monkeypatch` (so it is undone afterwards), or from the test body. An
+    autouse fixture is torn down AFTER monkeypatch, which would leave the
+    draining thread calling the real sweep.
+    """
+    import threading
+    import time as _t
+
+    deadline = _t.time() + timeout
+    while True:
+        alive = [t for t in threading.enumerate()
+                 if t.name == "sysible-updates-refresh" and t.is_alive()]
+        if not alive:
+            return
+        if _t.time() >= deadline:
+            raise AssertionError(
+                f"{len(alive)} background sweep(s) outlived the test")
+        for t in alive:
+            t.join(timeout=0.2)

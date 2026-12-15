@@ -256,50 +256,43 @@ fi
 chmod +x "$BASE/sysible_controller"
 
 # =========================================================
-# PROVISION THE TLS CERTIFICATE
-# The API used to be plain HTTP, which put the admin API key,
-# SSH enrollment passwords, and password hashes on the wire in
-# the clear. sysible_controller now requires a cert/key pair to
-# launch uvicorn with TLS. There's no public domain on a LAN
-# deployment, so a CA-signed cert isn't an option - generate a
-# self-signed one instead, scoped to localhost/127.0.0.1 plus
-# whatever LAN IP and hostname this machine currently has.
+# PROVISION THE TLS IDENTITY
 #
-# Only generated if missing, so re-running the installer (e.g.
-# a code redeploy) never rotates - and breaks - a cert that's
-# already been copied out to agents for pinning.
+# A LOCAL CA plus a server certificate signed by it. The CA's certificate is
+# what agents pin, so reissuing the server certificate later -- for a new
+# address, or on expiry -- no longer invalidates a single agent's pin. Under the
+# old self-signed scheme the leaf WAS the anchor, so every reissue broke the
+# whole fleet at once; that is not hypothetical, it stranded a four-host fleet
+# and enrolment then failed 0/4 on a mismatch the repair itself had created.
+#
+# MINTED BY PYTHON, not by openssl here. This block used to build its own
+# `subjectAltName=` in shell, and docker/entrypoint.sh built a second one, and
+# backend/tls_manager.py built a third for every later reissue. Three lists,
+# maintained separately -- and they drifted: the container one did not carry the
+# compose service alias `controller`, so Sysible Connect could not reach the
+# controller beside it and the error took days to find. One implementation now,
+# in tls_manager.bootstrap_first_cert().
+#
+# The venv is already created and its requirements installed above, so
+# `cryptography` is importable here.
+#
+# Only issued when missing, so re-running the installer for a code redeploy
+# never rotates -- and breaks -- certificates agents have already pinned.
 # =========================================================
 CERT_DIR="$BASE/certs"
 CERT_FILE="$CERT_DIR/server.crt"
 KEY_FILE="$CERT_DIR/server.key"
+mkdir -p "$CERT_DIR"
 
-if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
-  echo "Generating self-signed TLS certificate..."
-  mkdir -p "$CERT_DIR"
-
-  # Every IP `hostname -I` reports, not just the first - Controller
-  # Configuration's "All Detected IPs (failover)" address mode can ship
-  # an agent bundle pointed at any of this machine's NICs, and TLS
-  # hostname/SAN verification (requests' verify=<ca file>) checks
-  # whichever address is actually in the request URL, so the cert has
-  # to cover every one of them up front or failover to a non-first NIC
-  # would otherwise fail verification.
-  SAN="DNS:localhost,IP:127.0.0.1,DNS:$(hostname)"
-  for ip in $(hostname -I 2>/dev/null); do
-    SAN="$SAN,IP:$ip"
-  done
-
-  openssl req -x509 -newkey rsa:2048 -nodes \
-    -keyout "$KEY_FILE" \
-    -out "$CERT_FILE" \
-    -days 3650 \
-    -subj "/CN=sysible-controller" \
-    -addext "subjectAltName=$SAN"
-
-  chmod 600 "$KEY_FILE"
-  chmod 644 "$CERT_FILE"
-else
-  echo "TLS certificate already present, leaving it in place."
+if ! (cd "$BASE" && SYSIBLE_CERT_DIR="$CERT_DIR" python3 -c '
+import sys
+from backend import tls_manager
+made = tls_manager.bootstrap_first_cert()
+print("issued a local CA and a server certificate signed by it"
+      if made else "TLS certificate already present, leaving it in place")
+'); then
+  echo "FATAL: could not provision the TLS identity." >&2
+  exit 1
 fi
 
 # trust.crt is the trust anchor copied out to agents for

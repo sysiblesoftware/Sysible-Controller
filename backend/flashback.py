@@ -197,7 +197,19 @@ def restore_payload(host_id: str, restore_id: int):
         # instead, so reading the original name covers every build.
         return r.headers.get(f"X-Flashback-{suffix}") or ""
 
-    return {"path": _hdr("Path"), "sha256": _hdr("Sha256")}, r.content
+    # Mode rides as four octal digits ("0644"), and is ABSENT when the snapshot
+    # recorded none -- an older Flashback, or a capture from before it was kept.
+    # Relayed as the string it arrived as: parsing it here would give two places
+    # an opinion about the notation, and one of them would eventually be wrong.
+    meta = {"path": _hdr("Path"), "sha256": _hdr("Sha256")}
+    # ABSENT, not empty. The wire says "no mode recorded" by omitting the header;
+    # this says it by omitting the key. One rule instead of two -- and an older
+    # Flashback then yields exactly the meta this returned before the mode
+    # existed, which is what keeps the rename-compatibility test honest.
+    mode = _hdr("Mode")
+    if mode:
+        meta["mode"] = mode
+    return meta, r.content
 
 
 def ack_restore(host_id: str, restore_id: int, ok: bool = True) -> dict:
@@ -239,10 +251,15 @@ def rp_open(host_id: str, label: str, roots: str = "", note: str = "",
                                    status=502) from None
 
 
-def rp_manifest(point_id: int, entries: list) -> dict:
-    """One chunk of a manifest. Returns {"missing": [sha256, …]}."""
+def rp_manifest(point_id: int, entries: list, drop: list = None,
+                host_id: str = "") -> dict:
+    """One chunk of a manifest. Returns {"missing": [sha256, …]}.
+
+    `drop` removes paths, which a capture needs when a file changed or vanished
+    between the walk that wrote the manifest and the read that uploads it."""
     r = _call("POST", "/api/agent/restore-point/manifest",
-              json={"point_id": int(point_id), "entries": entries or []})
+              json={"point_id": int(point_id), "entries": entries or [],
+                    "drop": drop or [], "host_id": str(host_id or "")})
     try:
         return r.json() or {}
     except Exception:
@@ -250,9 +267,10 @@ def rp_manifest(point_id: int, entries: list) -> dict:
                                    status=502) from None
 
 
-def rp_blobs(point_id: int, blobs: list) -> dict:
+def rp_blobs(point_id: int, blobs: list, host_id: str = "") -> dict:
     r = _call("POST", "/api/agent/restore-point/blobs",
-              json={"point_id": int(point_id), "blobs": blobs or []})
+              json={"point_id": int(point_id), "blobs": blobs or [],
+                    "host_id": str(host_id or "")})
     try:
         return r.json() or {}
     except Exception:
@@ -260,9 +278,20 @@ def rp_blobs(point_id: int, blobs: list) -> dict:
                                    status=502) from None
 
 
-def rp_seal(point_id: int) -> dict:
+def rp_fail(point_id: int, reason: str, host_id: str = "") -> dict:
+    r = _call("POST", "/api/agent/restore-point/fail",
+              json={"point_id": int(point_id), "reason": str(reason or ""),
+                    "host_id": str(host_id or "")})
+    try:
+        return r.json() or {}
+    except Exception:
+        raise FlashbackUnavailable("Flashback returned a malformed reply.",
+                                   status=502) from None
+
+
+def rp_seal(point_id: int, host_id: str = "") -> dict:
     r = _call("POST", "/api/agent/restore-point/seal",
-              json={"point_id": int(point_id)})
+              json={"point_id": int(point_id), "host_id": str(host_id or "")})
     try:
         return r.json() or {}
     except Exception:

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { api } from "../api.js";
 import { hasUpdates, hostsWithUpdates, isUnknown } from "../updates.js";
 import HostResults from "../components/HostResults.jsx";
@@ -43,12 +43,27 @@ const ST = { queued: "#7a7a7a", running: "#e0a83a", done: "#4ec07a", failed: "#e
 function InstallHostRow({ h }) {
   const [open, setOpen] = React.useState(false);
   const hasOut = (h.output || "").trim().length > 0;
+  // OPENABLE WHILE IT RUNS, not only once it has finished. The agent reports
+  // what the command has printed so far every couple of seconds, so a running
+  // host has something to read — and on the installs worth watching, twenty
+  // minutes of package transaction, it is the only thing there is to read.
+  // Clickable even before the first report lands: a row that cannot be opened
+  // is indistinguishable from one with nothing to say, which is what made this
+  // look like it had stopped working.
+  const running = h.status === "running";
+  const canOpen = hasOut || running;
+  const pre = React.useRef(null);
+  // Tail it. Each poll replaces the text, and without this the pane would sit
+  // at the top of the buffer showing the start of an upgrade that has moved on.
+  React.useEffect(() => {
+    if (open && running && pre.current) pre.current.scrollTop = pre.current.scrollHeight;
+  }, [open, running, h.output]);
   return (
     <div style={{ borderTop: "1px solid var(--border)" }}>
-      <div className="spread" style={{ padding: "5px 8px", cursor: hasOut ? "pointer" : "default", gap: 8 }}
-           onClick={() => hasOut && setOpen((o) => !o)}>
+      <div className="spread" style={{ padding: "5px 8px", cursor: canOpen ? "pointer" : "default", gap: 8 }}
+           onClick={() => canOpen && setOpen((o) => !o)}>
         <span style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <span className="faint" style={{ width: 10 }}>{hasOut ? (open ? "▾" : "▸") : ""}</span>
+          <span className="faint" style={{ width: 10 }}>{canOpen ? (open ? "▾" : "▸") : ""}</span>
           <span className="dot" style={{ background: ST[h.status] || C.faint }} />
           <span>{h.host}</span>
         </span>
@@ -62,11 +77,21 @@ function InstallHostRow({ h }) {
           <CopyButton text={() => h.output} title="Copy this host's update output" />
         </div>
       )}
-      {open && hasOut && (
-        <pre style={{ margin: 0, maxHeight: 260, overflow: "auto", background: "#0d1117", color: "#c9d1d9",
+      {open && (
+        <pre ref={pre}
+             style={{ margin: 0, maxHeight: 260, overflow: "auto", background: "#0d1117", color: "#c9d1d9",
                       borderTop: "1px solid var(--border)", padding: "8px 10px",
                       fontFamily: "ui-monospace, Menlo, monospace", fontSize: 12, whiteSpace: "pre-wrap" }}>
-          {h.output}
+          {hasOut ? h.output : (
+            /* Opened before the first report. Say which of the two silences
+               this is, rather than showing an empty black box: an older agent
+               reports nothing at all and the output arrives only at the end. */
+            <span style={{ color: "#8b949e" }}>
+              Waiting for this host to print something. If nothing appears, its
+              agent predates live output and will report everything at once when
+              the command finishes.
+            </span>
+          )}
         </pre>
       )}
     </div>
@@ -202,14 +227,48 @@ export default function Updates({ role }) {
   const [okMsg, setOkMsg] = useState("");
 
   const [liveLoading, setLiveLoading] = useState(false);
-  const load = useCallback((refresh = 0, live = 0) => {
-    (live ? setLiveLoading : setLoading)(true); setErr("");
-    api.fleetUpdates(refresh, live)
-      .then((d) => setData({ hosts: d.hosts || [], ts: (d.ts ? d.ts * 1000 : Date.now()) }))
-      .catch((e) => setErr(e.message))
-      .finally(() => { setLoading(false); setLiveLoading(false); });
+  // A rescan no longer blocks the request: the server starts the sweep and
+  // returns what it already has, marked `scanning`. So the spinner stays up and
+  // we POLL until the sweep lands, instead of holding one request open for the
+  // per-host timeout -- 90 seconds, or 180 with a metadata refresh -- and
+  // calling that "scanning".
+  const scanPollRef = useRef(null);
+  const stopScanPoll = useCallback(() => {
+    if (scanPollRef.current) { clearTimeout(scanPollRef.current); scanPollRef.current = null; }
   }, []);
+  const load = useCallback((refresh = 0, live = 0) => {
+    // Whatever poll is pending belongs to the LAST load. `load` is called from
+    // four places -- mount, Rescan, a finished reboot and a finished install --
+    // and leaving the old chain running would double the request rate and
+    // orphan its timeout, since `settle` overwrites the one ref that cancels it.
+    stopScanPoll();
+    (live ? setLiveLoading : setLoading)(true); setErr("");
+    const settle = (d) => {
+      setData({ hosts: d.hosts || [], ts: (d.ts ? d.ts * 1000 : Date.now()) });
+      if (d.scanning) {
+        // Still counting. Keep the spinner and ask again shortly; each reply
+        // carries the rows that have landed so far, so the table fills in.
+        scanPollRef.current = setTimeout(() => {
+          api.fleetUpdates(0, 0).then(settle).catch((e) => {
+            setErr(e.message); setLoading(false); setLiveLoading(false);
+          });
+        }, 2000);
+        return;
+      }
+      stopScanPoll();
+      setLoading(false); setLiveLoading(false);
+    };
+    api.fleetUpdates(refresh, live)
+      .then(settle)
+      .catch((e) => {
+        setErr(e.message); stopScanPoll();
+        setLoading(false); setLiveLoading(false);
+      });
+  }, [stopScanPoll]);
   useEffect(() => { load(0); }, [load]);
+  // A poll that outlives the view would set state on an unmounted component and
+  // keep asking the server about a screen nobody is looking at.
+  useEffect(() => stopScanPoll, [stopScanPoll]);
 
   const hosts = data.hosts;
   const summary = useMemo(() => {

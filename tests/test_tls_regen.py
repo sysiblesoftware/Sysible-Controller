@@ -47,10 +47,24 @@ def test_regenerate_covers_hostname_and_ip(tmp_certs):
     assert "10.5.5.5" in ips
     # localhost/loopback always retained so local health checks keep working.
     assert "localhost" in dns and "127.0.0.1" in ips
-    # trust bundle == the self-signed leaf; key is 0600.
-    assert trust.read_bytes() == cert.read_bytes()
+    # THE TRUST BUNDLE IS THE CA, NOT THE LEAF. This assertion used to read
+    # `trust.read_bytes() == cert.read_bytes()`, which pinned the defect: while
+    # the anchor WAS the leaf, every reissue invalidated every agent's pin at
+    # once, and widening a SAN was a fleet-wide outage.
+    assert trust.read_bytes() != cert.read_bytes(), \
+        "the anchor is the leaf again -- reissuing would strand every agent"
+    assert trust.read_bytes() == tls_manager.ca_cert_path().read_bytes()
     assert oct(key.stat().st_mode & 0o777) == "0o600"
-    assert tls_manager.current_is_self_signed() is True
+    assert oct(tls_manager.ca_key_path().stat().st_mode & 0o777) == "0o600", \
+        "the CA key signs this controller's identity; it is not world-readable"
+    # Not self-signed any more -- the CA signed it -- but still OURS to reissue,
+    # which is the question every caller was really asking.
+    assert tls_manager.current_is_self_signed() is False
+    assert tls_manager.current_is_ours_to_reissue() is True
+    from cryptography import x509 as _x509
+    assert tls_manager.is_signed_by_local_ca(
+        _x509.load_pem_x509_certificate(cert.read_bytes())), \
+        "the served cert is not actually signed by the local CA"
 
 
 def test_regenerate_classifies_numeric_as_ip_not_dns(tmp_certs):
@@ -131,9 +145,14 @@ def test_regenerate_endpoint_covers_current_nic_when_saved_ip_is_stale(
     # omits the real address and "Regenerate" appears to do nothing. The route
     # must union the saved address with the CURRENT NIC IPs so the reissued cert
     # actually covers where the controller answers now.
-    import backend.app as app_module
+    # Patched on agent_bundle, not on backend.app: this union is now
+    # agent_bundle.required_cert_addresses(), shared with `sysiblectl certs` so
+    # the checker and the issuer cannot drift about what the cert must cover.
+    # backend.app still imports detect_local_ips for other routes, so patching
+    # it there silently stopped reaching this one.
+    import backend.agent_bundle as ab
     monkeypatch.setattr(tls_manager, "restart_backend", lambda *a, **k: None)
-    monkeypatch.setattr(app_module, "detect_local_ips", lambda: ["192.168.1.250"])
+    monkeypatch.setattr(ab, "detect_local_ips", lambda: ["192.168.1.250"])
     cert, _, _ = tmp_certs
     tls_manager.regenerate_self_signed(ips=["10.0.0.1"])
     db.set_controller_config("", "192.168.1.90", "ip", 9000)   # stale saved lease
@@ -147,7 +166,7 @@ def test_regenerate_endpoint_covers_current_nic_when_saved_ip_is_stale(
 
 def test_regenerate_endpoint_refuses_pki(controller, superuser_headers, tmp_certs, monkeypatch):
     monkeypatch.setattr(tls_manager, "restart_backend", lambda *a, **k: None)
-    monkeypatch.setattr(tls_manager, "current_is_self_signed", lambda: False)
+    monkeypatch.setattr(tls_manager, "current_is_ours_to_reissue", lambda: False)
     db.set_controller_config("x.example", "", "hostname", 9000)
     r = controller.post("/controller-config/tls/regenerate-self-signed", headers=superuser_headers)
     assert r.status_code == 400
@@ -211,7 +230,7 @@ def test_restart_backend_falls_back_without_systemd_run(monkeypatch):
 def test_pki_cert_is_not_clobbered(controller, superuser_headers, tmp_certs, monkeypatch):
     # If a custom (non-self-signed) cert is installed, an address change must NOT
     # regenerate over it — only surface a note.
-    monkeypatch.setattr(tls_manager, "current_is_self_signed", lambda: False)
+    monkeypatch.setattr(tls_manager, "current_is_ours_to_reissue", lambda: False)
     db.set_controller_config("", "192.168.1.100", "ip", 9000)
     r = controller.post("/controller-config", headers=superuser_headers, json={
         "hostname": "", "ip": "192.168.1.101", "address_mode": "ip", "port": 9000,
@@ -223,26 +242,40 @@ def test_pki_cert_is_not_clobbered(controller, superuser_headers, tmp_certs, mon
 
 
 def test_refresh_local_agent_trust_repins_and_bounces_local_agent(tmp_certs, monkeypatch):
-    # A rotated self-signed cert invalidates the local self-agent's pin, dropping
-    # the controller from its own fleet. refresh_local_agent_trust must repin the
-    # new leaf and bounce sysible-agent WHEN a local agent exists — and no-op (no
-    # write, no restart) when one doesn't.
-    import subprocess
+    """Reissuing used to drop the controller out of its own fleet; this repins
+    the local self-agent in place. It must no-op when no agent is installed.
+
+    IT WRITES THE TRUST ANCHOR, NOT THE LEAF. This used to assert
+    `pin == CERT_FILE`, which was right only while the anchor WAS the leaf.
+    Pinning a CA-issued leaf does not work at all -- the leaf is not self-signed
+    and cannot anchor itself, so OpenSSL looks for an issuer it has not got --
+    which would have recreated the very outage this function prevents, on the
+    controller's own agent, the first time anyone migrated.
+
+    It also patches tls_manager's own helpers rather than os.path.exists. The
+    previous version replaced the GLOBAL os.path.exists with `lambda p: True`,
+    which is not confined to the function under test: for the duration of this
+    test every existence check anywhere in the process answered yes.
+    """
     cert, _, _ = tmp_certs
-    tls_manager.regenerate_self_signed(ips=["192.168.8.228"])
+    tls_manager.reissue_server_cert(ips=["192.168.8.228"])
     pin = cert.parent / "pin" / "controller.crt"
     monkeypatch.setattr(tls_manager, "_AGENT_PINNED_CERT", str(pin))
     restarts = []
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: restarts.append(a[0]) or type("P", (), {})())
+    monkeypatch.setattr(tls_manager, "_bounce_local_agent",
+                        lambda: restarts.append("sysible-agent.service"))
 
-    # No local agent installed -> no-op.
-    monkeypatch.setattr(tls_manager.os.path, "exists", lambda p: False if p == "/opt/sysible-agent/agent.py" else True)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 1})())
+    # No local agent installed -> no write, no restart.
+    monkeypatch.setattr(tls_manager, "_local_agent_installed", lambda: False)
     assert tls_manager.refresh_local_agent_trust() is False
     assert not pin.exists() and not restarts
 
-    # Local agent present -> repin + restart.
-    monkeypatch.setattr(tls_manager.os.path, "exists", lambda p: True)
+    # Local agent present -> repin with the ANCHOR + restart.
+    monkeypatch.setattr(tls_manager, "_local_agent_installed", lambda: True)
     assert tls_manager.refresh_local_agent_trust() is True
-    assert pin.exists() and pin.read_bytes() == tls_manager.CERT_FILE.read_bytes()
-    assert any("sysible-agent.service" in " ".join(c) for c in restarts)
+    assert pin.exists()
+    assert pin.read_bytes() == tls_manager.trust_bundle_bytes()
+    assert pin.read_bytes() == tls_manager.ca_cert_path().read_bytes()
+    assert pin.read_bytes() != tls_manager.CERT_FILE.read_bytes(), \
+        "it wrote the leaf, which cannot anchor itself"
+    assert restarts == ["sysible-agent.service"]

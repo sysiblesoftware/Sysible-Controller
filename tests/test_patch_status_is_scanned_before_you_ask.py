@@ -39,7 +39,7 @@ def srv(monkeypatch):
     monkeypatch.setitem(server._UPDATES_CACHE, "ts", 0.0)
     monkeypatch.setitem(server._UPDATES_REFRESHING, "on", False)
     # reachability is re-judged from live heartbeats; not what these assert
-    monkeypatch.setattr(server, "_with_live_reachability", lambda h: h)
+    monkeypatch.setattr(server, "_with_live_facts", lambda h: h)
     return server
 
 

@@ -44,7 +44,7 @@ def test_a_host_that_is_back_is_not_still_reported_offline(srv, monkeypatch):
     _agents(monkeypatch, srv, {"h1": 2})
     stale = [{"id": "h1", "host": "deb-web-1", "online": False, "error": "offline",
               "total": None, "security": None}]
-    row = srv._with_live_reachability(stale)[0]
+    row = srv._with_live_facts(stale)[0]
     assert row["online"] is True, "a host heartbeating two seconds ago is reported offline"
     assert row["error"] != "offline", \
         "it still claims the host is offline while the host is answering"
@@ -56,7 +56,7 @@ def test_a_host_that_really_is_gone_still_reads_offline(srv, monkeypatch):
     """The other half. Refreshing reachability must not whitewash a host that is
     genuinely down into looking fine."""
     _agents(monkeypatch, srv, {"h1": 9999})
-    rows = srv._with_live_reachability(
+    rows = srv._with_live_facts(
         [{"id": "h1", "host": "deb-web-1", "online": True, "error": None}])
     assert rows[0]["online"] is False
 
@@ -65,7 +65,7 @@ def test_counts_are_never_rewritten(srv, monkeypatch):
     """Only reachability is cheap enough to refresh. Package counts come from the
     scan, and silently changing them here would make the timestamp a lie."""
     _agents(monkeypatch, srv, {"h1": 2})
-    row = srv._with_live_reachability(
+    row = srv._with_live_facts(
         [{"id": "h1", "host": "x", "online": False, "error": "offline",
           "total": 7, "security": 3, "mgr": "apt", "reboot": True}])[0]
     assert (row["total"], row["security"], row["mgr"], row["reboot"]) == (7, 3, "apt", True)
@@ -75,7 +75,7 @@ def test_an_ssh_only_host_is_left_alone(srv, monkeypatch):
     """No agent, so there is no heartbeat to judge it by. Marking it offline
     because the inventory has never heard of it would invent a fact."""
     _agents(monkeypatch, srv, {"h1": 2})
-    rows = srv._with_live_reachability(
+    rows = srv._with_live_facts(
         [{"id": None, "host": "ssh-box", "online": None, "error": None}])
     assert rows[0]["online"] is None
 
@@ -87,7 +87,7 @@ def test_a_lost_inventory_does_not_blank_the_screen(srv, monkeypatch):
         raise RuntimeError("controller unreachable")
     monkeypatch.setattr(srv.api, "get_agents", boom)
     given = [{"id": "h1", "host": "x", "online": True, "error": None}]
-    assert srv._with_live_reachability(given) == given
+    assert srv._with_live_facts(given) == given
 
 
 def test_both_return_paths_go_through_it():
@@ -102,7 +102,7 @@ def test_both_return_paths_go_through_it():
     import re as _re
     returns = _re.findall(r"return \{[^}]*?\"hosts\":[^}]*?\}", block, _re.S)
     assert returns, "no returns found -- the slice is wrong"
-    missing = [r for r in returns if "_with_live_reachability" not in r]
+    missing = [r for r in returns if "_with_live_facts" not in r]
     assert not missing, (
         "a return hands back cached reachability:\n" + "\n".join(missing))
 
@@ -122,9 +122,9 @@ def test_the_posture_sweep_does_not_cache_reachability_either():
     block = SRC[SRC.index('@app.get("/api/fleet-posture")'):]
     block = block[:block.index("def _probe_metrics") if "def _probe_metrics" in block
                   else block.index("\n@app.")]
-    assert block.count("_with_live_reachability") == 3, (
+    assert block.count("_with_live_facts") == 3, (
         "not every return of the posture sweep re-judges reachability: "
-        f"found {block.count('_with_live_reachability')} of 3")
+        f"found {block.count('_with_live_facts')} of 3")
 
 
 def test_the_online_window_is_defined_once():

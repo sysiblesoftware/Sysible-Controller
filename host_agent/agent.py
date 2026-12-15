@@ -16,8 +16,8 @@ Configuration (env vars, all optional except the token on first run):
   SYSIBLE_POLL_INTERVAL    Seconds between heartbeats/command polls when idle (default 1.5) -
                            a queued command is picked up on the very next poll, so this is
                            the main knob on "how long after I click Run does the agent notice"
-  SYSIBLE_CA_CERT          Path to the controller's TLS cert, copied from its
-                           $BASE/certs/server.crt, for pinned verification
+  SYSIBLE_CA_CERT          Path to the controller's TRUST ANCHOR, copied from its
+                           $BASE/certs/trust.crt, for pinned verification
                            (default /etc/sysible/controller.crt)
 
 The token may also be passed as the first CLI argument, e.g.:
@@ -211,7 +211,8 @@ _CONN_HINTS = (
     ("certificate verify failed",
      "TLS verification failed against the pinned controller cert at {pin}"
      " - the controller's certificate has changed, or does not cover this address. "
-     "Re-copy certs/server.crt from the controller to that path."),
+     "Re-copy certs/trust.crt from the controller to that path (certs/server.crt "
+     "on a controller old enough not to have trust.crt), then restart this agent."),
     ("hostname mismatch",
      "the controller's certificate does not name this address. Dial the controller "
      "by a name/IP its cert covers, or re-issue the cert for it."),
@@ -381,13 +382,31 @@ FB_EXCLUDE = _fb_env("EXCLUDE", ":".join([
 
 # =========================================================
 # TLS
-# The controller's cert is self-signed (LAN-only, no public domain),
-# so verification means pinning that specific cert rather than
-# trusting any CA - or, worse, disabling verification entirely. Copy
-# the controller's $BASE/certs/server.crt to this host once (e.g. via
-# scp, the same one-time step as distributing the enrollment token)
-# and either leave it at the default path below or point
-# SYSIBLE_CA_CERT at wherever it landed.
+# The controller is not on a public domain, so verification means
+# pinning what IT says to pin rather than trusting any CA - or, worse,
+# disabling verification entirely.
+#
+# WHAT TO COPY IS trust.crt, NOT server.crt. backend/tls_manager.py
+# keeps both: server.crt is the leaf the controller serves, trust.crt
+# is "what gets copied out to clients/agents for pinning". On a
+# controller using a local CA they are DIFFERENT -- trust.crt is the
+# CA -- and that difference is the whole point: pin the CA and a leaf
+# rotation stops stranding every agent in the fleet. Pin the leaf and
+# the next rotation breaks them all again, which is what this file
+# used to tell operators to do. Only on a plain self-signed controller
+# are the two the same file, and on one old enough to predate
+# trust.crt, server.crt is the right fallback.
+#
+# backend/agent_bundle.py ships trust.crt and falls back to server.crt, so a
+# bundle-installed agent gets this right -- but only since its TRUST_FILE began
+# deriving from SYSIBLE_CERT_DIR. Before that it resolved to
+# PROJECT_ROOT/certs/trust.crt, which in a container is inside the image while
+# tls_manager writes to the /data volume, so every bundle a containerised
+# controller built silently shipped the LEAF.
+#
+# Copy it once (e.g. via scp, the same one-time step as distributing
+# the enrollment token) and either leave it at the default path below
+# or point SYSIBLE_CA_CERT at wherever it landed.
 # =========================================================
 _CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", "/etc/sysible/controller.crt")
 
@@ -399,7 +418,52 @@ _CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", "/etc/sysible/controller.crt")
 # An operator who *intends* to rely on the public trust store can opt in explicitly
 # with SYSIBLE_ALLOW_SYSTEM_CA=1.
 _ALLOW_SYSTEM_CA = os.getenv("SYSIBLE_ALLOW_SYSTEM_CA", "0").strip().lower() in ("1", "true", "yes", "on")
-if CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE):
+def _looks_like_pem_cert(path) -> bool:
+    """Is the pinned file actually a certificate?
+
+    EXISTENCE WAS THE ONLY CHECK, and a file that exists is not a trust anchor.
+    Walked into while helping an operator refresh a stale pin: the suggested
+    command was
+
+        curl -sk .../trust-bundle -H "X-API-Key: $(cat /opt/sysible/api_key.txt)" \
+             -o /tmp/trust.crt
+        sudo install -m 0644 /tmp/trust.crt /etc/sysible/controller.crt
+
+    run on the MANAGED host, where api_key.txt does not exist -- it lives on the
+    controller. cat failed, curl sent an empty key, the controller answered 401,
+    and `-o` wrote the JSON error body to the file. install then copied that over
+    a working trust anchor, and because nothing here looks inside the file the
+    agent went on offering it to OpenSSL as a CA.
+
+    What an operator then sees is a TLS error about the CONTROLLER's certificate,
+    for a file on their own disk that contains {"detail":"Missing or invalid API
+    key"}. The cause is one `head -c 32` away and the agent was not saying it.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return False
+    return b"-----BEGIN CERTIFICATE-----" in head
+
+
+if (CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE)
+        and not _looks_like_pem_cert(_CA_CERT_FILE)):
+    # Fail closed and SAY WHY. Still pointed at the bad path so requests refuses
+    # rather than quietly falling back to the system store, but the operator now
+    # gets the one sentence that identifies the problem instead of a TLS error
+    # about a certificate that was never involved.
+    print(
+        f"[agent] the pinned controller cert at {_CA_CERT_FILE} is not a PEM "
+        "certificate - it contains no '-----BEGIN CERTIFICATE-----' line. "
+        "Something overwrote it (a failed download writes the error body to the "
+        "file). Copy certs/trust.crt from the controller's install directory "
+        "again and check it with `openssl x509 -in <file> -noout -subject` BEFORE "
+        "installing it.",
+        file=sys.stderr,
+    )
+    _VERIFY = _CA_CERT_FILE
+elif CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE):
     _VERIFY = _CA_CERT_FILE
 elif CONTROLLER.startswith("https://") and _ALLOW_SYSTEM_CA:
     print(
@@ -415,7 +479,7 @@ elif CONTROLLER.startswith("https://"):
     # keeps retrying, so it recovers as soon as the cert is delivered (bundle/scp).
     print(
         f"[agent] no pinned controller cert at {_CA_CERT_FILE} - refusing to connect "
-        "without pinning. Copy the controller's certs/server.crt there (it ships in "
+        "without pinning. Copy the controller's certs/trust.crt there (it ships in "
         "the enrollment bundle) or set SYSIBLE_CA_CERT; set SYSIBLE_ALLOW_SYSTEM_CA=1 "
         "only if you deliberately trust the system CA store."
     )
@@ -940,24 +1004,138 @@ def _local_user_exists(user):
 _CMD_TIMEOUT = int(os.getenv("SYSIBLE_AGENT_CMD_TIMEOUT", "1800"))
 
 
-def _exec(argv, shell=False, input_data=None, timeout=None):
+# How often a streaming command reports what it has printed so far. Each report
+# is one small POST, so this is the trade between "the console looks alive" and
+# "a fleet install is not also a load test". Two seconds against a poll the
+# console already runs every three.
+_PROGRESS_INTERVAL = float(os.getenv("SYSIBLE_AGENT_PROGRESS_INTERVAL", "2"))
+
+
+def _exec(argv, shell=False, input_data=None, timeout=None, progress=None):
+    """Run a command and return {stdout, stderr, returncode}.
+
+    WITH `progress`, and only then, the output is read as it arrives and handed
+    to that callback every couple of seconds, so a long package upgrade can be
+    watched instead of guessed at. Without it this is exactly what it always
+    was -- one subprocess.run -- because every other caller in this file goes
+    through here and none of them wants a second implementation's edge cases.
+    """
+    if progress is None:
+        try:
+            proc = subprocess.run(argv, shell=shell,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True,
+                                  timeout=timeout or _CMD_TIMEOUT, input=input_data)
+            return {
+                "stdout": _truncate(proc.stdout),
+                "stderr": _truncate(proc.stderr),
+                "returncode": proc.returncode,
+            }
+        except subprocess.TimeoutExpired:
+            return {"stdout": "", "stderr": "command timed out", "returncode": -1}
+        except Exception as e:
+            return {"stdout": "", "stderr": str(e), "returncode": -1}
+    return _exec_streaming(argv, shell, input_data, timeout, progress)
+
+
+def _exec_streaming(argv, shell, input_data, timeout, progress):
+    """_exec's streaming half. Kept separate so the ordinary path above stays a
+    single call that cannot be broken by a change made for this one.
+
+    BOTH PIPES GET THEIR OWN READER. Reading one then the other deadlocks the
+    moment the unread pipe fills -- which on a package upgrade is a matter of
+    seconds -- and that is a hang with no output at all, strictly worse than the
+    buffering this replaces. They stay separate rather than merged because the
+    controller reads stderr on its own to recognise a refused sudo.
+    """
+    deadline = time.time() + (timeout or _CMD_TIMEOUT)
+    bufs = {"stdout": [], "stderr": []}
+    lock = threading.Lock()
     try:
-        proc = subprocess.run(argv, shell=shell,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True,
-                              timeout=timeout or _CMD_TIMEOUT, input=input_data)
-        return {
-            "stdout": _truncate(proc.stdout),
-            "stderr": _truncate(proc.stderr),
-            "returncode": proc.returncode,
-        }
-    except subprocess.TimeoutExpired:
-        return {"stdout": "", "stderr": "command timed out", "returncode": -1}
+        proc = subprocess.Popen(
+            argv, shell=shell, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if input_data is not None else None,
+            universal_newlines=True)
     except Exception as e:
         return {"stdout": "", "stderr": str(e), "returncode": -1}
 
+    def pump(stream, key):
+        try:
+            for line in iter(stream.readline, ""):
+                with lock:
+                    bufs[key].append(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
-def _run_as_user(user, cmd, become_password=None, want_root=False):
+    readers = [threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True)]
+    for t in readers:
+        t.start()
+    if input_data is not None:
+        # Written and CLOSED: a sudo -S that never sees EOF waits for a password
+        # that is never coming, and the whole point here is the long commands.
+        try:
+            proc.stdin.write(input_data)
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    def snapshot():
+        with lock:
+            return "".join(bufs["stdout"]), "".join(bufs["stderr"])
+
+    timed_out = False
+    # Not 0.0: the first comparison would then be against the epoch and fire
+    # immediately, sending a report of an empty buffer before the command has
+    # had a chance to print anything.
+    last = time.time()
+    sent = None
+    while True:
+        if proc.poll() is not None:
+            break
+        if time.time() > deadline:
+            timed_out = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            break
+        now = time.time()
+        if now - last >= _PROGRESS_INTERVAL:
+            last = now
+            out, err = snapshot()
+            # ONLY WHEN IT CHANGED. A command can be busy and silent for
+            # minutes -- a dnf transaction verifying packages, a long apt
+            # unpack -- and re-posting an identical tail every couple of
+            # seconds for the whole of it is pure cost. Nothing is lost: the
+            # console already holds the last report.
+            if (out, err) != sent and (out or err):
+                sent = (out, err)
+                try:
+                    progress(out, err)
+                except Exception:
+                    pass  # a reporting failure must never fail the command
+        time.sleep(0.2)
+    for t in readers:
+        t.join(timeout=5)
+    out, err = snapshot()
+    if timed_out:
+        # The non-streaming path throws the output away here. Keeping it is the
+        # difference between "command timed out" and knowing WHERE it stopped,
+        # which on a package transaction is the whole question.
+        return {"stdout": _truncate(out),
+                "stderr": _truncate((err + "\ncommand timed out").strip()),
+                "returncode": -1}
+    return {"stdout": _truncate(out), "stderr": _truncate(err),
+            "returncode": proc.returncode}
+
+
+def _run_as_user(user, cmd, become_password=None, want_root=False, progress=None):
     """RBAC: run `cmd` as local user `user`. Tried as that user first, so
     read-only commands work even for a user with no sudo; on a privilege
     error it's retried under that user's own sudo. Elevation uses `sudo -n`
@@ -1009,7 +1187,7 @@ def _run_as_user(user, cmd, become_password=None, want_root=False):
                 else ["sudo", "-n", "runuser", "-u", user, "--"] + inner)
 
     if want_root:
-        res = _exec(elevated, input_data=stdin)
+        res = _exec(elevated, input_data=stdin, progress=progress)
         if res["returncode"] == 0:
             return res
         # Only a SUDO POLICY refusal justifies dropping back; a script that ran
@@ -1022,7 +1200,7 @@ def _run_as_user(user, cmd, become_password=None, want_root=False):
             "sorry, try again", "authentication failure"))
         if not policy:
             return res
-        fallback = _exec(plain)
+        fallback = _exec(plain, progress=progress)
         note = (f"\n[sysible] NOT RUN AS ROOT. '{user}' cannot sudo on this host, so "
                 f"this ran unprivileged and anything needing root inside it will have "
                 f"been refused — read the output with that in mind. Grant '{user}' "
@@ -1031,7 +1209,12 @@ def _run_as_user(user, cmd, become_password=None, want_root=False):
         fallback["stderr"] = (fallback["stderr"] or "").rstrip() + note
         return fallback
 
-    first = _exec(plain)
+    # STREAMED EVEN THOUGH IT MAY BE DISCARDED. This attempt is usually the
+    # run; when it turns out to be a privilege probe, the elevated re-run below
+    # streams over the top of it. Progress carries a TAIL of the output so far
+    # rather than appended chunks, so the second attempt REPLACES the first on
+    # screen instead of printing underneath it.
+    first = _exec(plain, progress=progress)
     # Look for the privilege error in BOTH streams: some commands redirect
     # their stderr into stdout (e.g. `... 2>&1`), which would otherwise hide a
     # "Permission denied" from this check and stop us from escalating.
@@ -1039,7 +1222,7 @@ def _run_as_user(user, cmd, become_password=None, want_root=False):
     if first["returncode"] == 0 or not _looks_like_privilege_error(combined):
         return first
 
-    res = _exec(elevated, input_data=stdin)
+    res = _exec(elevated, input_data=stdin, progress=progress)
 
     if res["returncode"] != 0:
         low = (res["stderr"] or "").lower()
@@ -1076,7 +1259,8 @@ def _run_as_user(user, cmd, become_password=None, want_root=False):
     return res
 
 
-def run_command(cmd, run_as=None, become_password=None, want_root=False):
+def run_command(cmd, run_as=None, become_password=None, want_root=False,
+                progress=None):
     # RBAC path: a task tagged with an initiating admin username runs as the
     # matching local user, gated by that host's sudo policy (see
     # _run_as_user). Without run_as it's an internal/controller task: a root
@@ -1084,10 +1268,43 @@ def run_command(cmd, run_as=None, become_password=None, want_root=False):
     # (the pre-RBAC behaviour, unchanged).
     if run_as:
         return _run_as_user(run_as, cmd, become_password=become_password,
-                            want_root=want_root)
+                            want_root=want_root, progress=progress)
     if os.geteuid() != 0:
         cmd = "sudo -n bash -c " + shlex.quote(cmd)
-    return _exec(cmd, shell=True)
+    return _exec(cmd, shell=True, progress=progress)
+
+
+# What a progress report carries: the LAST this many characters of each stream.
+# Not the whole buffer -- a months-behind dnf transaction prints megabytes, and
+# re-sending all of it every couple of seconds would make watching an install
+# more expensive than running it. A tail is also what a person actually reads,
+# and the final result still carries the full output.
+_PROGRESS_TAIL = int(os.getenv("SYSIBLE_AGENT_PROGRESS_TAIL", str(64 * 1024)))
+
+
+def send_progress(state, task_id, stdout, stderr):
+    """Tell the controller what this task has printed so far. Best effort.
+
+    SILENT ON AN OLDER CONTROLLER. The route did not exist before this feature,
+    so a 404 here is an older controller rather than a fault, and a host that
+    logged one every two seconds for the length of every upgrade would be
+    teaching its operator to ignore the agent log. One attempt, no retry, no
+    noise -- the command's own result is unaffected either way.
+    """
+    try:
+        r = _request(
+            "POST",
+            f"/agents/{state['host_id']}/tasks/{task_id}/progress",
+            json={
+                "agent_secret": state["agent_secret"],
+                "stdout": (stdout or "")[-_PROGRESS_TAIL:],
+                "stderr": (stderr or "")[-_PROGRESS_TAIL:],
+            },
+            timeout=10,
+        )
+        return r is not None and getattr(r, "status_code", 0) < 400
+    except Exception:
+        return False
 
 
 def send_result(state, task_id, result):
@@ -1771,7 +1988,12 @@ def _fb_collect():
             truncated = True
             return
         total += len(b64)
-        files.append({"path": fp, "content_b64": b64})
+        files.append({"path": fp, "content_b64": b64,
+                      # The permission bits, so a restore that has to RECREATE
+                      # this file has something to set them from. Without it the
+                      # restoring agent's umask decided, and a recreated
+                      # /etc/shadow came back readable by every local user.
+                      "mode": st.st_mode & 0o7777})
 
     for root in roots:
         if os.path.isfile(root):
@@ -1897,6 +2119,23 @@ def _rp_capture(state, label=""):
     point_id = (r.json() or {}).get("point_id")
     by_path = {e["path"]: e for e in entries}
 
+    def _give_up(why):
+        """Say so, and leave the console a reason instead of "capturing…".
+
+        EVERY failure below used to be a string returned into this agent's own
+        log, with the restore point left OPEN. A point can only be open or
+        sealed, so a capture that died an hour ago looked exactly like one still
+        running -- for good. The console had no way to know, because the only
+        process that knew was this one, and it kept it to itself.
+        """
+        try:
+            _request("POST", f"/agents/{host}/restore-point/fail",
+                     headers={"X-Agent-Secret": state["agent_secret"]},
+                     json={"point_id": point_id, "reason": why}, timeout=60)
+        except Exception:
+            pass
+        return why
+
     missing = []
     for i in range(0, len(entries), RP_MANIFEST_CHUNK):
         chunk = entries[i:i + RP_MANIFEST_CHUNK]
@@ -1904,7 +2143,7 @@ def _rp_capture(state, label=""):
                       headers={"X-Agent-Secret": state["agent_secret"]},
                       json={"point_id": point_id, "entries": chunk}, timeout=120)
         if rr.status_code >= 400:
-            return f"manifest refused (HTTP {rr.status_code})"
+            return _give_up(f"manifest refused (HTTP {rr.status_code})")
         missing += (rr.json() or {}).get("missing") or []
 
     # Only the content this whole fleet has never seen. Batched by BYTES, not
@@ -1927,22 +2166,62 @@ def _rp_capture(state, label=""):
             return f"content refused (HTTP {rr.status_code})"
         sent += (rr.json() or {}).get("stored") or 0
         return None
+
+    # THE MACHINE DOES NOT HOLD STILL WHILE IT IS BEING CAPTURED.
+    #
+    # The walk above hashed every file; the reads below happen seconds to
+    # minutes later, and on a managed host something under /etc changes in
+    # between often enough to be the normal case. Two things went wrong then,
+    # and both ended the same way -- the point stayed open forever:
+    #
+    #   changed  the recorded digest is of bytes that no longer exist, the
+    #            store VERIFIES digests (rightly: it is content-addressed), so
+    #            the upload was refused 400 and the capture stopped dead;
+    #   vanished the read raised OSError and was skipped, so the manifest went
+    #            on naming content nothing could ever supply, and seal refused.
+    #
+    # Neither is a fault worth losing a capture over. A file that changed is
+    # captured as it is NOW, under its real digest, and its manifest entry is
+    # corrected; a file that has gone is dropped from the manifest, because a
+    # restore cannot put back something there are no bytes for. Both are sent
+    # before sealing, and the point seals.
+    amended, dropped = [], []
     for sha, path in want.items():
         try:
             with open(path, "rb") as fh:
                 body = fh.read()
         except OSError:
+            dropped.append(path)
             continue
+        real = hashlib.sha256(body).hexdigest()
+        if real != sha:
+            e = by_path.get(path)
+            if e is None:
+                dropped.append(path)
+                continue
+            e = dict(e, sha256=real, size=len(body))
+            by_path[path] = e
+            amended.append(e)
+            sha = real
         enc = base64.b64encode(body).decode()
-        if size + len(enc) > RP_BLOB_BATCH_BYTES:
+        if batch and size + len(enc) > RP_BLOB_BATCH_BYTES:
             err = _flush()
             if err:
-                return err
+                return _give_up(err)
         batch.append({"sha256": sha, "content_b64": enc})
         size += len(enc)
     err = _flush()
     if err:
-        return err
+        return _give_up(err)
+
+    for i in range(0, max(len(amended), len(dropped)), RP_MANIFEST_CHUNK):
+        rr = _request("POST", f"/agents/{host}/restore-point/manifest",
+                      headers={"X-Agent-Secret": state["agent_secret"]},
+                      json={"point_id": point_id,
+                            "entries": amended[i:i + RP_MANIFEST_CHUNK],
+                            "drop": dropped[i:i + RP_MANIFEST_CHUNK]}, timeout=120)
+        if rr.status_code >= 400:
+            return _give_up(f"manifest correction refused (HTTP {rr.status_code})")
 
     rr = _request("POST", f"/agents/{host}/restore-point/seal",
                   headers={"X-Agent-Secret": state["agent_secret"]},
@@ -1952,9 +2231,13 @@ def _rp_capture(state, label=""):
             why = (rr.json() or {}).get("detail") or rr.text[:200]
         except Exception:
             why = rr.text[:200]
-        return f"could not seal: {why}"
+        return _give_up(f"could not seal: {why}")
+    moved = ""
+    if amended or dropped:
+        moved = (f", {len(amended)} file(s) changed and {len(dropped)} vanished "
+                 f"during the capture")
     return (f"restore point #{point_id}: {len(entries)} entries, "
-            f"{sent} new file(s) uploaded")
+            f"{sent} new file(s) uploaded{moved}")
 
 
 def _rp_poll(state):
@@ -2182,6 +2465,15 @@ def _fb_apply_restore(state, item):
     # (when it sent both). An agent that reads this name talks to any build.
     path = r.headers.get("X-Flashback-Path") or item.get("path") or ""
     want = (r.headers.get("X-Flashback-Sha256") or "").lower()
+    # Four octal digits ("0644") when the snapshot recorded this file's mode. The
+    # header is ABSENT when it did not -- an older Flashback, or a capture from
+    # before the mode was kept -- and absent must not look like 0644 or like 0.
+    # Parsed base 8 to match how it is sent. 0 means "nothing recorded", which is
+    # what decides the fallback in _fb_apply_restore below.
+    try:
+        want_mode = int(r.headers.get("X-Flashback-Mode") or "0", 8) & 0o7777
+    except ValueError:
+        want_mode = 0
     content = r.content
     allowed, why = _fb_restorable(path)
     if not allowed:
@@ -2217,13 +2509,34 @@ def _fb_apply_restore(state, item):
         try:
             mode = os.stat(path).st_mode & 0o7777
         except OSError:
-            pass
-        with open(tmp, "wb") as fh:
+            # RECREATING A FILE THAT IS NOT THERE -- which is the headline use of
+            # a config time machine, so it is not a corner. There is no mode on
+            # disk to keep, so it must come from the snapshot; until the snapshot
+            # carried one the umask decided, and root's default umask makes 0644.
+            # A recreated /etc/shadow, sudoers, ssh host key or wireguard conf
+            # came back readable by every local user. Flashback's own schema says
+            # why: "mode, uid and gid are not decoration".
+            #
+            # With nothing recorded (a snapshot from before this), 0600 is the
+            # only safe guess. A file that should have been readable is one chmod
+            # away and the line below says so out loud; a secret handed to every
+            # user on the host cannot be taken back.
+            mode = want_mode or 0o600
+            if not want_mode:
+                print(f"[agent] restore {rid}: recreating {path}, and this snapshot "
+                      f"recorded no mode - writing it 0600 (root only). chmod it "
+                      f"if it needs to be readable more widely.")
+        # 0600 AT CREATION, not after the write: open() creates with the umask, so
+        # the bytes would sit world-readable for as long as the write takes, which
+        # for a secret is long enough. O_NOFOLLOW so a symlink planted at the temp
+        # path cannot redirect the write somewhere else.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
         print(f"[agent] restore {rid}: wrote {path} ({len(content)} bytes)")
     except OSError as e:
@@ -2644,9 +2957,28 @@ def loop(state):
                     # want_root: the controller sets it for actions whose UI
                     # promises root. Absent on an older controller, which then
                     # behaves exactly as it did before.
+                    # LIVE OUTPUT, while the command is still running. The
+                    # controller buffers what arrives here so the console can
+                    # tail a package upgrade instead of watching a spinner for
+                    # twenty minutes with nothing to read.
+                    #
+                    # `alive` latches off on the first refusal: an older
+                    # controller has no such route, and a host that kept posting
+                    # to it every two seconds for the length of every upgrade
+                    # would be generating load and log noise to no end. One
+                    # failure is enough to conclude nobody is listening.
+                    alive = {"on": True}
+
+                    def _progress(out, err, _tid=task_id):
+                        if not alive["on"]:
+                            return
+                        if not send_progress(state, _tid, out, err):
+                            alive["on"] = False
+
                     result = run_command(task["command"], task.get("run_as"),
                                          task.get("become_password"),
-                                         want_root=bool(task.get("want_root")))
+                                         want_root=bool(task.get("want_root")),
+                                         progress=_progress)
                     send_result(state, task_id, result)
                 except (UnknownHostError, DisenrolledError):
                     raise
@@ -2725,6 +3057,55 @@ def main():
             # out of main() printed a twenty-line traceback on top of it,
             # every five seconds, which is how the one line that mattered
             # became the hardest thing in the journal to find.
+            sys.exit(1)
+        except OSError as e:
+            # ONE CLAUSE FOR BOTH, because requests.exceptions.RequestException
+            # IS an OSError and Python takes the first matching except. Written
+            # as two clauses with the OSError one first, `raise` in it propagated
+            # straight out of main() instead of falling through to the next --
+            # which is not how except clauses work, and turned every unreachable
+            # controller back into the traceback loop this exists to end. This
+            # file's own tests caught it.
+            #
+            # HTTPError is handled above, before either case: it has a verdict
+            # and an exit code of its own.
+            if isinstance(e, requests.exceptions.RequestException):
+                # NOT REACHING THE CONTROLLER AT ALL -- the common one. Refused,
+                # unroutable, unresolvable, timed out, or a certificate this
+                # agent would not accept. None of these are an HTTP answer, so
+                # they used to leave main() as a traceback; with Restart=always
+                # that is a traceback every few seconds, for ever, and the
+                # journal becomes unreadable exactly when it is all there is.
+                print(f"[agent] could not reach the controller at {CONTROLLER}: "
+                      f"{_why_unreachable(e)}. Trying again shortly.",
+                      file=sys.stderr)
+            elif "certificate bundle" in str(e) or _CA_CERT_FILE in str(e):
+                # A MISSING PIN, which is not even a RequestException. The agent
+                # fails closed: with no cert at _CA_CERT_FILE it points
+                # SESSION.verify at that path anyway, and requests'
+                # HTTPAdapter.cert_verify raises a BARE OSError from outside the
+                # try that would have turned it into a ConnectionError. Nothing
+                # caught it at all.
+                #
+                # Reported as four VMs crash-looping on four distributions:
+                #   Active: activating (auto-restart) (Result: exit-code)
+                #   Process: ... agent.py (code=exited, status=1/FAILURE)
+                print(f"[agent] the pinned controller certificate is missing at "
+                      f"{_CA_CERT_FILE}, so this agent cannot verify the controller "
+                      f"and will not connect without it. The enrollment bundle is "
+                      f"supposed to install it: re-download the bundle from the "
+                      f"Controller and run ./run_agent.sh again, or copy the "
+                      f"controller's certs/trust.crt there yourself (certs/"
+                      f"server.crt on a controller old enough not to have "
+                      f"trust.crt). trust.crt is the ANCHOR: on a controller "
+                      f"using a local CA it IS the CA, and pinning the leaf "
+                      f"instead breaks again at the next reissue.",
+                      file=sys.stderr)
+            else:
+                print(f"[agent] could not start enrollment: {e}", file=sys.stderr)
+            # Exit 1, never 78: every one of these can fix itself -- a controller
+            # still starting, a route that comes up, a certificate delivered --
+            # and under Restart=always the restart IS the retry.
             sys.exit(1)
 
     loop(state)

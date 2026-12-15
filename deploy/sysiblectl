@@ -100,7 +100,15 @@ _p_volume_declared() { case "$1" in
   # are already going wrong -- skipped the certificate the operator installed
   # by hand and reported success. It is deliberately NOT part of
   # slop-caddy-data: that volume holds the certificates Caddy issues itself.
-  slop)          echo "slop-idp-data slop-caddy-data slop-caddy-config slop-tls flashback-data baseline-data controller-data slep-data connect-data updater-data" ;;
+  #
+  # visualizer-data holds the architecture diagrams people draw. Visualizer was
+  # stateless until it gained them, and adding its volume to the compose file
+  # without adding it here is the third time this list has fallen behind -- the
+  # same shape as baseline-data and slop-tls above. These are drawings nobody
+  # can re-derive: there is no upstream to re-fetch them from, so the volume IS
+  # the copy. Caught by the test beside this file, which compares this line
+  # against the real compose file when both repositories are checked out.
+  slop)          echo "slop-idp-data slop-caddy-data slop-caddy-config slop-tls flashback-data baseline-data visualizer-data controller-data slep-data connect-data updater-data" ;;
 esac; }
 
 # The project name compose uses for $CFG. With no -p (and _compose passes none),

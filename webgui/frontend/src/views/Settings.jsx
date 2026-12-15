@@ -469,6 +469,70 @@ function PasswordPolicy() {
   );
 }
 
+// WHAT THE ADDRESS WATCH LAST DID. The controller does not ask the box what its
+// address is — it watches which address the fleet actually reaches it at, and
+// moves itself when the advertised one has gone silent (backend/self_address.py).
+// That is the right behaviour for a box whose DHCP lease changed while nobody
+// was looking, and it was completely invisible: the move was recorded on this
+// very endpoint and printed to the service log, and nothing rendered it. The
+// only evidence an operator had was that the controller was suddenly at a
+// different address, which is how it gets reported — as a mystery.
+//
+// It stays on screen until the controller restarts. A fleet-wide address change
+// is not a toast.
+function AddressRepair({ repair }) {
+  if (!repair || !repair.new) return null;
+  const when = repair.at ? new Date(repair.at * 1000).toLocaleString() : null;
+  const moved = !!repair.healed;
+  return (
+    <div className={moved ? "error-box" : "note"} role="alert"
+         style={{ marginBottom: 12, fontSize: 12.5 }}>
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>
+        {moved
+          ? <>This controller moved itself to <code>{repair.new}</code></>
+          : <>This controller is being reached at <code>{repair.new}</code>, not its
+             configured address</>}
+      </div>
+      {repair.old && (
+        <div style={{ marginBottom: 4 }}>
+          Was <code>{repair.old}</code>{when ? <> · {when}</> : null}
+        </div>
+      )}
+      {repair.reason && <div className="faint" style={{ marginBottom: 4 }}>{repair.reason}</div>}
+      {repair.note && <div style={{ marginBottom: 4 }}>{repair.note}</div>}
+      {moved && (
+        // The half that is NOT automatic, and the half that strands a fleet.
+        <div>
+          Agents enrolled before this still dial <code>{repair.old}</code> — the move
+          changes what this controller advertises, not what is already installed.
+          Repoint them with <code>migrate_agent.sh</code> from the enrollment bundle
+          (they keep their identity and re-attach), or give this host a static
+          address and set it above.
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Which addresses the fleet is actually reaching this controller at. Useful on
+// its own when nothing has moved: it answers "which IP should I put here?" with
+// evidence instead of a guess.
+function ObservedAddresses({ seen, current }) {
+  const rows = (seen || []).filter((r) => r && r.address);
+  if (rows.length < 2) return null;   // one address, and it is the one in the box
+  return (
+    <div className="faint" style={{ fontSize: 12, marginBottom: 10 }}>
+      <div style={{ marginBottom: 2 }}>Reached at:</div>
+      {rows.map((r) => (
+        <div key={r.address} className="mono">
+          {r.address}{r.address === current ? " (configured)" : ""}
+          {" · "}{r.count} request{r.count === 1 ? "" : "s"} from {r.sources} peer{r.sources === 1 ? "" : "s"}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function ControllerCfg() {
   const [cfg, setCfg] = useState(null);
   const [ver, setVer] = useState(null);
@@ -519,10 +583,12 @@ function ControllerCfg() {
           )}
         </div>
       )}
+      <AddressRepair repair={cfg.address_repair} />
       <p className="faint" style={{ marginTop: 0, marginBottom: 10 }}>
         The controller is addressed by <b>IP</b> so agents never depend on DNS being configured
         on each host. Choose a single IP, or ship every detected NIC address.
       </p>
+      <ObservedAddresses seen={cfg.observed_addresses} current={cfg.ip} />
       <label className="field"><span>Address mode</span>
         <select value={cfg.address_mode === "all" ? "all" : "ip"} onChange={set("address_mode")}>
           <option value="ip">Single IP</option>

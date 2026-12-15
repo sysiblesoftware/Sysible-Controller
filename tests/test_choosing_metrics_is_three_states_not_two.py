@@ -148,14 +148,22 @@ def seen(page_dir):
         out["body"] = pg.inner_text("#root")
         out["auditd_row"] = row("auditd").inner_text()
         out["fips_row"] = row("FIPS mode").inner_text()
-        seg = row("Secure Boot").locator(".seg button")
+        seg = row("Secure Boot").locator(".metric-seg .btn")
         out["buttons"] = [seg.nth(i).inner_text() for i in range(seg.count())]
 
         def selected(label):
-            s = row(label).locator(".seg button.on")
+            s = row(label).locator(".metric-seg .btn.on")
             return s.inner_text() if s.count() else None
         out["selected"] = {k: selected(k) for k in
                            ("Secure Boot", "auditd", "FIPS mode")}
+        # The COMPUTED look of a chosen button against an unchosen one. A class
+        # name proves nothing about what an operator sees.
+        out["chosen_style"] = row("Secure Boot").locator(".metric-seg .btn.on").evaluate(
+            "e => { const c = getComputedStyle(e);"
+            " return [c.borderColor, c.backgroundColor, c.color].join('|'); }")
+        out["other_style"] = row("Secure Boot").locator(".metric-seg .btn.ghost").first.evaluate(
+            "e => { const c = getComputedStyle(e);"
+            " return [c.borderColor, c.backgroundColor, c.color].join('|'); }")
 
         # Each interaction waits for its own call to land before the next.
         def click(label, which):
@@ -164,7 +172,7 @@ def seen(page_dir):
             correct behaviour and made the first version of this read a GET and
             assert on its arguments."""
             n = pg.evaluate("() => window.__calls.filter(c => c[0] === 'set').length")
-            row(label).locator(".seg button", has_text=which).click()
+            row(label).locator(".metric-seg .btn", has_text=which).click()
             pg.wait_for_function(
                 "n => window.__calls.filter(c => c[0] === 'set').length > n", arg=n)
             return pg.evaluate(
@@ -199,7 +207,7 @@ def seen(page_dir):
         pg2.goto((page_dir / "ro.html").as_uri(), wait_until="load")
         pg2.wait_for_selector("text=Secure Boot")
         out["readonly_body"] = pg2.inner_text("#root")
-        out["readonly_disabled"] = pg2.locator(".seg button[disabled]").count()
+        out["readonly_disabled"] = pg2.locator(".metric-seg .btn[disabled]").count()
         b.close()
     return out
 
@@ -279,3 +287,17 @@ def test_an_auditor_sees_the_list_but_cannot_change_it(seen):
     assert "needs an operator role" in seen["readonly_body"], seen["readonly_body"][:200]
     assert seen["readonly_disabled"] > 0, (
         "an auditor was offered controls that will 403")
+
+
+def test_the_chosen_button_actually_looks_different(seen):
+    """The class was right and the control was invisible.
+
+    Every button carried the class the first version of this file asserted on,
+    and every one of them rendered identically, because the markup used a
+    `.seg` class borrowed from the Visualizer's console that does not exist in
+    this stylesheet. Twelve passing tests and a control nobody could read. So
+    this one asks the browser what it actually painted.
+    """
+    assert seen["chosen_style"] != seen["other_style"], (
+        "the selected button is styled exactly like the unselected ones: "
+        + seen["chosen_style"])

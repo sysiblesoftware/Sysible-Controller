@@ -1336,3 +1336,16 @@ tr:hover td { background: var(--row-hover); }
 /* A table that fits inside the fold: the default row padding turns 12 names
    into a scroll of its own. */
 table.compact th, table.compact td { padding: 3px 6px; font-size: var(--fs-sm); }
+
+/* The metric picker's three-state control (Inherit / On / Off).
+   `.btn.ghost` is this console's unselected button and `.btn` its selected
+   one, so the pair carries the state; `.on` only tightens the selected edge so
+   a run of three reads as one control rather than three buttons. Written
+   against a `.seg` class first, borrowed from the Visualizer's console, which
+   does not exist in this stylesheet -- so every button rendered identically and
+   nothing showed which one was chosen. The browser test asserted on the CLASS
+   and passed throughout; it took looking at the thing. */
+.metric-seg { display: inline-flex; gap: var(--sp-0); flex: 0 0 auto; }
+.metric-seg .btn { padding: var(--sp-0) var(--sp-2); font-size: var(--fs-sm);
+                   border-radius: var(--r-sm); }
+.metric-seg .btn.on { border-color: var(--accent); }

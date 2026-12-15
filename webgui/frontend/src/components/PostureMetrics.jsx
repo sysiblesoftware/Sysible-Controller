@@ -125,18 +125,22 @@ export default function PostureMetrics({ scope, target, env = "", canWrite = tru
                 <span className="faint" style={{ fontSize: 11.5, minWidth: 130, textAlign: "right" }}>
                   {eff.on ? "watched" : "not watched"} · {WHERE[eff.from] || eff.from}
                 </span>
-                <span className="seg" style={{ opacity: busy === m.key || busy === "*" ? 0.5 : 1 }}>
+                <span className="metric-seg"
+                      style={{ opacity: busy === m.key || busy === "*" ? 0.5 : 1 }}>
                   {scope !== "fleet" && (
                     <button type="button" disabled={!canWrite}
-                            className={here === "inherit" ? "on" : ""}
+                            className={"btn sm" + (here === "inherit" ? " on" : " ghost")}
+                            aria-pressed={here === "inherit"}
                             title="Use whatever the wider scope says"
                             onClick={() => set(m.key, null)}>Inherit</button>
                   )}
                   <button type="button" disabled={!canWrite}
-                          className={here === "on" ? "on" : ""}
+                          className={"btn sm" + (here === "on" ? " on" : " ghost")}
+                          aria-pressed={here === "on"}
                           onClick={() => set(m.key, true)}>On</button>
                   <button type="button" disabled={!canWrite}
-                          className={here === "off" ? "on" : ""}
+                          className={"btn sm" + (here === "off" ? " on" : " ghost")}
+                          aria-pressed={here === "off"}
                           onClick={() => set(m.key, false)}>Off</button>
                 </span>
               </div>

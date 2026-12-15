@@ -96,10 +96,12 @@ function PostureScope() {
         an environment or a single host can override it.
       </p>
       <div className="row" style={{ gap: 8, alignItems: "center", marginBottom: 12 }}>
-        <span className="seg">
-          <button type="button" className={scope === "fleet" ? "on" : ""}
+        <span className="metric-seg">
+          <button type="button" className={"btn sm" + (scope === "fleet" ? "" : " ghost")}
+                  aria-pressed={scope === "fleet"}
                   onClick={() => setScope("fleet")}>Whole fleet</button>
-          <button type="button" className={scope === "env" ? "on" : ""}
+          <button type="button" className={"btn sm" + (scope === "env" ? "" : " ghost")}
+                  aria-pressed={scope === "env"}
                   onClick={() => setScope("env")} disabled={!envs.length}>
             One environment
           </button>

@@ -78,6 +78,11 @@ HEALED = {
     "note": "certificate reissued for 192.168.1.40",
 }
 SEEN_ONLY = dict(HEALED, healed=False, note="", reason="seen at 192.168.1.40 by 3 peers")
+# heal() returns this when the certificate could not be reissued: it TRIED to
+# move and could not, so it is still advertising an address the fleet is not
+# reaching it at. Nothing fixes that on its own.
+BLOCKED = dict(HEALED, healed=False, blocked=True,
+               note="left the address alone: could not reissue TLS (no key material)")
 
 SEEN = [
     {"address": "192.168.1.40", "count": 214, "sources": 7, "last": 1765000000},
@@ -185,6 +190,13 @@ def seen_text(tmp_path_factory):
     cfg = {"ip": "192.168.1.22", "port": 9000, "address_mode": "ip",
            "address_repair": SEEN_ONLY, "observed_addresses": SEEN}
     return _text(_build(tmp_path_factory.mktemp("seen"), cfg))
+
+
+@pytest.fixture(scope="module")
+def blocked_text(tmp_path_factory):
+    cfg = {"ip": "192.168.1.22", "port": 9000, "address_mode": "ip",
+           "address_repair": BLOCKED, "observed_addresses": SEEN}
+    return _text(_build(tmp_path_factory.mktemp("blocked"), cfg))
 
 
 @pytest.fixture(scope="module")
@@ -296,3 +308,31 @@ def test_one_observed_address_is_not_worth_a_list(quiet_text):
     assert "Reached at" not in quiet_text, (
         "a controller reached at exactly the address it is configured for does "
         "not need a list of one:\n" + quiet_text)
+
+
+# --------------------------------------------- it tried and could not move
+
+def test_a_move_that_failed_does_not_read_as_a_move_that_happened(blocked_text):
+    assert "moved itself" not in blocked_text, (
+        "the certificate reissue failed and the address did not move, but the "
+        "console says it did:\n" + blocked_text)
+    assert "could not move itself" in blocked_text, (
+        "a failed self-repair leaves the controller stuck on a dead address "
+        "and the console does not say so:\n" + blocked_text)
+
+
+def test_a_failed_move_says_what_the_stale_address_will_do_to_new_agents(blocked_text):
+    low = blocked_text.lower()
+    assert "still advertising" in low, (
+        "nothing says the controller is handing out the address nobody can "
+        "reach it at:\n" + blocked_text)
+    assert "could not reissue tls" in low, (
+        "the reason the move failed was dropped; that is the thing to fix:\n"
+        + blocked_text)
+
+
+def test_a_failed_move_does_not_send_anyone_round_the_fleet(blocked_text):
+    # Nothing moved, so every agent is still pointing where it always was.
+    assert "migrate_agent.sh" not in blocked_text, (
+        "the address did not change; repointing the fleet would be work for "
+        "nothing:\n" + blocked_text)

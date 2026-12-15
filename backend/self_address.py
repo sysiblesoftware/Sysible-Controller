@@ -237,7 +237,11 @@ def heal(db, tls, config: dict, candidate: str) -> dict:
             note = ("the installed certificate still names the old address — "
                     "reissue it for " + candidate)
     except Exception as exc:  # noqa: BLE001
-        return {"healed": False, "old": old, "new": candidate,
+        # `blocked` separates "tried and could not" from "did not try". Both
+        # come back healed=False, and the console must not render a controller
+        # that is now stuck on a dead address in the same quiet grey as one
+        # whose operator switched self-repair off on purpose.
+        return {"healed": False, "blocked": True, "old": old, "new": candidate,
                 "note": f"left the address alone: could not reissue TLS ({exc})"}
 
     db.set_controller_config(config.get("hostname") or "", candidate, "ip",

@@ -484,15 +484,30 @@ function AddressRepair({ repair }) {
   if (!repair || !repair.new) return null;
   const when = repair.at ? new Date(repair.at * 1000).toLocaleString() : null;
   const moved = !!repair.healed;
+  // Three different situations, and only one of them is routine. `blocked` is
+  // the controller having TRIED to move and failed -- it is now advertising an
+  // address the fleet is not reaching it at, and nothing will fix that on its
+  // own. Rendering that in the same quiet grey as "self-repair is off" is how
+  // the operator finds out from a stranded fleet instead of from this panel.
+  const blocked = !moved && !!repair.blocked;
   return (
-    <div className={moved ? "error-box" : "note"} role="alert"
+    <div className={moved || blocked ? "error-box" : "note"} role="alert"
          style={{ marginBottom: 12, fontSize: 12.5 }}>
       <div style={{ fontWeight: 600, marginBottom: 4 }}>
         {moved
           ? <>This controller moved itself to <code>{repair.new}</code></>
+          : blocked
+          ? <>This controller could not move itself to <code>{repair.new}</code></>
           : <>This controller is being reached at <code>{repair.new}</code>, not its
              configured address</>}
       </div>
+      {blocked && (
+        <div style={{ marginBottom: 4 }}>
+          It is still advertising <code>{repair.old}</code>, which the fleet is not
+          reaching it at. Newly enrolled agents will be given that address and will
+          not come back. Fix the certificate, or set the address below by hand.
+        </div>
+      )}
       {repair.old && (
         <div style={{ marginBottom: 4 }}>
           Was <code>{repair.old}</code>{when ? <> · {when}</> : null}

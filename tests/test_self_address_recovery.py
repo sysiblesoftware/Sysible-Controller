@@ -324,3 +324,103 @@ def test_the_note_does_not_call_the_new_certificate_self_signed():
     assert out["healed"] is True
     assert "reissued for 192.168.1.40" in out["note"], out["note"]
     assert "self-signed" not in out["note"].lower(), out["note"]
+
+
+# ------------------------------------------- one pass of the watch, both ways
+def _pass(monkeypatch, *, self_repair, tls=None):
+    """Run ONE pass of the address watch against a real db and a stand-in tls."""
+    from backend import app as app_mod, db
+    db.init_db()
+    db.set_controller_config("", "192.168.1.22", "ip", 9000)
+    monkeypatch.setattr(app_mod, "_ADDR_SELF_REPAIR", self_repair)
+    # ONE stand-in, patched over the real module: the pass reaches tls_manager
+    # by import, not by argument, so this is the only way in -- and both calls
+    # have to land on the same object or `calls` records half of them.
+    tls = tls or _TLS()
+    monkeypatch.setattr("backend.tls_manager.current_is_ours_to_reissue",
+                        tls.current_is_ours_to_reissue, raising=False)
+    monkeypatch.setattr("backend.tls_manager.reissue_server_cert",
+                        tls.reissue_server_cert, raising=False)
+    app_mod._addr_sightings.clear()
+    app_mod._addr_last_heal.clear()
+    _earned(app_mod._addr_sightings, "192.168.1.40", time.time())
+    app_mod._address_watch_pass()
+    return dict(app_mod._addr_last_heal)
+
+
+def test_a_pass_that_moves_the_address_records_it_for_the_console(monkeypatch):
+    out = _pass(monkeypatch, self_repair=True)
+    assert out.get("healed") is True, out
+    assert out.get("old") == "192.168.1.22" and out.get("new") == "192.168.1.40", out
+    assert out.get("reason"), "nothing says why it moved: %r" % (out,)
+    assert out.get("at"), "no timestamp on the move: %r" % (out,)
+
+
+def test_self_repair_off_still_tells_the_console_what_it_saw(monkeypatch):
+    """Switching the repair off switches off the REPAIR, not the reporting.
+
+    `SYSIBLE_ADDRESS_SELF_REPAIR=0` is for a controller deliberately advertised
+    at an address it is never dialled on. The operator who set it still needs to
+    know when the fleet moved -- otherwise the one setting that says "leave my
+    address alone" also makes a real drift invisible.
+    """
+    from backend import db
+    out = _pass(monkeypatch, self_repair=False)
+
+    assert out.get("healed") is False, out
+    assert out.get("new") == "192.168.1.40", out
+    assert db.get_controller_config()["ip"] == "192.168.1.22", \
+        "self-repair is off and the address moved anyway"
+
+
+def test_self_repair_off_says_why_and_not_just_that_it_is_off(monkeypatch):
+    """The console prints this verbatim. "Your configured address is wrong",
+    with no evidence behind it, is an assertion an operator cannot check -- and
+    the evidence was being written to the service log only."""
+    out = _pass(monkeypatch, self_repair=False)
+    assert out.get("reason"), (
+        "the drift was reported with no reason; the evidence for it only "
+        "reached the service log: %r" % (out,))
+    assert out.get("note") == "self-repair is off", out
+
+
+def test_a_pass_in_all_mode_leaves_everything_alone(monkeypatch):
+    from backend import app as app_mod, db
+    db.init_db()
+    db.set_controller_config("", "192.168.1.22", "all", 9000)
+    monkeypatch.setattr(app_mod, "_ADDR_SELF_REPAIR", True)
+    app_mod._addr_sightings.clear(); app_mod._addr_last_heal.clear()
+    _earned(app_mod._addr_sightings, "192.168.1.40", time.time())
+
+    app_mod._address_watch_pass()
+
+    assert app_mod._addr_last_heal == {}, (
+        "'all' mode re-resolves on every bundle; nothing should be moved or "
+        "reported: %r" % (app_mod._addr_last_heal,))
+
+
+def test_a_failed_reissue_is_marked_as_blocked_not_merely_unhealed(monkeypatch):
+    """"Tried and could not" and "did not try" both come back healed=False.
+
+    The console renders them differently -- one is a controller now advertising
+    an address the fleet cannot reach it at, the other is an operator's
+    deliberate setting -- so it needs something to tell them apart that is not
+    the prose of the note.
+    """
+    from backend import db
+    db.init_db()
+    db.set_controller_config("", "192.168.1.22", "ip", 9000)
+
+    out = sa.heal(db, _TLS(fail=True), db.get_controller_config(), "192.168.1.40")
+
+    assert out["healed"] is False
+    assert out.get("blocked") is True, (
+        "a failed reissue is indistinguishable from self-repair being off: %r" % (out,))
+    assert db.get_controller_config()["ip"] == "192.168.1.22"
+
+
+def test_self_repair_off_is_not_marked_as_blocked(monkeypatch):
+    out = _pass(monkeypatch, self_repair=False)
+    assert not out.get("blocked"), (
+        "self-repair being off is a setting, not a failure; marking it blocked "
+        "would put a stuck-controller warning on a healthy one: %r" % (out,))

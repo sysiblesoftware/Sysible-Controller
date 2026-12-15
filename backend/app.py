@@ -373,9 +373,47 @@ _ADDR_CHECK_SECONDS = int(os.getenv("SYSIBLE_ADDRESS_CHECK_SECONDS", "60"))
 _ADDR_SELF_REPAIR = os.getenv("SYSIBLE_ADDRESS_SELF_REPAIR", "1") != "0"
 
 
-def _address_watch_loop():
+def _address_watch_pass():
+    """One pass of the watch: persist the tally, and move the address if it has
+    earned it. Separate from the loop below so that both outcomes -- repaired,
+    and reported-but-not-repaired -- are reachable from a test without a thread.
+    """
     import time as _t
     from backend import db as _db, tls_manager as _tls
+    self_address.prune(_addr_sightings)
+    self_address.save(_db, _addr_sightings)
+    cfg = _db.get_controller_config()
+    if cfg.get("address_mode") != "ip":
+        return            # "all" mode re-resolves on every bundle already
+    verdict = self_address.assess(_addr_sightings, cfg.get("ip") or "")
+    if not verdict["candidate"]:
+        return
+    if not _ADDR_SELF_REPAIR:
+        print("[controller] address drift: " + verdict["reason"]
+              + " (self-repair is off)")
+        _addr_last_heal.clear()
+        # The reason goes in too, not just to the log. The console shows this
+        # verbatim, and "the configured address is wrong" without the evidence
+        # for it is an assertion an operator has no way to check.
+        _addr_last_heal.update({"at": _t.time(), "healed": False,
+                                "old": cfg.get("ip") or "",
+                                "new": verdict["candidate"],
+                                "reason": verdict["reason"],
+                                "note": "self-repair is off"})
+        return
+    out = self_address.heal(_db, _tls, cfg, verdict["candidate"])
+    out["at"] = _t.time()
+    out["reason"] = verdict["reason"]
+    _addr_last_heal.clear()
+    _addr_last_heal.update(out)
+    print("[controller] " + ("moved from " if out["healed"] else "could not move from ")
+          + f"{out['old']} to {out['new']}: {verdict['reason']}"
+          + (f" — {out['note']}" if out["note"] else ""))
+
+
+def _address_watch_loop():
+    import time as _t
+    from backend import db as _db
     try:
         _addr_sightings.update(self_address.load(_db))
     except Exception:  # noqa: BLE001
@@ -383,31 +421,7 @@ def _address_watch_loop():
     while True:
         _t.sleep(_ADDR_CHECK_SECONDS)
         try:
-            self_address.prune(_addr_sightings)
-            self_address.save(_db, _addr_sightings)
-            cfg = _db.get_controller_config()
-            if cfg.get("address_mode") != "ip":
-                continue          # "all" mode re-resolves on every bundle already
-            verdict = self_address.assess(_addr_sightings, cfg.get("ip") or "")
-            if not verdict["candidate"]:
-                continue
-            if not _ADDR_SELF_REPAIR:
-                print("[controller] address drift: " + verdict["reason"]
-                      + " (self-repair is off)")
-                _addr_last_heal.clear()
-                _addr_last_heal.update({"at": _t.time(), "healed": False,
-                                        "old": cfg.get("ip") or "",
-                                        "new": verdict["candidate"],
-                                        "note": "self-repair is off"})
-                continue
-            out = self_address.heal(_db, _tls, cfg, verdict["candidate"])
-            out["at"] = _t.time()
-            out["reason"] = verdict["reason"]
-            _addr_last_heal.clear()
-            _addr_last_heal.update(out)
-            print("[controller] " + ("moved from " if out["healed"] else "could not move from ")
-                  + f"{out['old']} to {out['new']}: {verdict['reason']}"
-                  + (f" — {out['note']}" if out["note"] else ""))
+            _address_watch_pass()
         except Exception as _exc:  # noqa: BLE001
             print(f"[controller] address watch: {_exc}")
 

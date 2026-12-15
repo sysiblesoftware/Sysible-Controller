@@ -73,6 +73,35 @@ at all, so `journalctl -u sysible-agent` looked healthy while the agent was
 failing. If the journal is empty but the agent is clearly misbehaving, you are
 on such a build.
 
+### Every agent went unreachable at once after the controller's host rebooted
+
+A reboot can hand the Controller's host a new DHCP lease. The Controller notices
+— it watches which address the fleet actually dials it at — and once it is sure,
+it reissues its TLS certificate for the new address and rewrites its own
+configuration. **Settings → Controller** says so, naming the old address, the new
+one and what happened to the certificate.
+
+Half of that repair is not automatic. Agents enrolled before the move still dial
+the **old** address: the move changes what this Controller advertises to the next
+host, not what is already installed on the ones you have. Repoint them with
+`migrate_agent.sh` from the enrollment bundle — they keep their identity and
+re-attach — or give the host a static address and set it in the same panel.
+
+The same panel lists every address the fleet is reaching this Controller at, with
+the request and peer counts behind each, so the address to pin is the one with
+the traffic rather than a guess.
+
+If the panel says the Controller **could not** move itself, the certificate
+reissue failed and it deliberately left the address alone — a Controller that is
+unreachable can be recovered, one that is reachable but untrusted looks like an
+attack. It is still advertising the old address, so new enrollments will be given
+an address nobody can reach. Fix the certificate (**Settings → TLS / Certificates**,
+or `sysiblectl certs --fix`) or set the address by hand.
+
+Self-repair can be switched off with `SYSIBLE_ADDRESS_SELF_REPAIR=0`; with it off
+the Controller reports the unexpected address, with the evidence, and changes
+nothing.
+
 ### "An unreachable controller" with no reason
 
 An unreachable Controller must say **why**, once. The reason distinguishes DNS,

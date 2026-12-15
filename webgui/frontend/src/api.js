@@ -356,6 +356,17 @@ export const api = {
   suppressions: () => req("/api/suppressions"),
   addSuppression: (body) => req("/api/suppressions", { method: "POST", body }),
   removeSuppression: (id) => req(`/api/suppressions/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  // Posture policy — WHICH metrics this fleet is judged on, as opposed to a
+  // suppression, which accepts a finding on a metric still being watched.
+  // `on: null` clears an entry so the scope inherits again; `on: false` is an
+  // override that stays off even where the wider scope says on.
+  posturePolicy: (host = "", env = "") => req(
+    `/api/posture-policy?host=${encodeURIComponent(host)}&env=${encodeURIComponent(env)}`),
+  setPostureMetric: (body) => req("/api/posture-policy", { method: "PUT", body }),
+  clearPosturePolicy: (scope, target) => req(
+    `/api/posture-policy/${encodeURIComponent(scope)}/${encodeURIComponent(target)}`,
+    { method: "DELETE" }),
   // Fleet Query — ask one read-only question across the fleet.
   fleetQueryTypes: () => req("/api/fleet-query/types"),
   fleetQuery: (qtype, arg, targets = []) =>

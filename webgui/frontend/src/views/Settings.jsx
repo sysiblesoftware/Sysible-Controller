@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, noteRawStatus } from "../api.js";
 import CopyButton from "../components/CopyButton.jsx";
+import PostureMetrics from "../components/PostureMetrics.jsx";
 
 // Sysible Controller Settings: administrators, password policy, controller
 // address/port, license, and the admin audit log.
@@ -18,7 +19,8 @@ export default function Settings({ initialTab, sso }) {
     // Controller's API, which SLOP does not manage and cannot revoke. Hiding it
     // under SSO would leave the one thing SSO does not cover unreachable.
     ["service", "Service Accounts"],
-    ["policy", "Password Policy"], ["controller", "Controller"],
+    ["policy", "Password Policy"], ["posture", "Posture Metrics"],
+    ["controller", "Controller"],
     ["enrollacl", "Enrollment Access"], ["tls", "TLS / Certificates"],
     ["license", "License"], ["audit", "Audit Log"],
   ];
@@ -45,6 +47,7 @@ export default function Settings({ initialTab, sso }) {
       {tab === "me" && <MyAccount />}
       {tab === "service" && <ServiceAccounts />}
       {tab === "policy" && <PasswordPolicy />}
+      {tab === "posture" && <PostureScope />}
       {tab === "controller" && (
         <>
           <div className="settings-cols">
@@ -63,6 +66,70 @@ export default function Settings({ initialTab, sso }) {
 }
 
 function useErr() { const [err, setErr] = useState(""); return [err, setErr]; }
+
+// Which posture metrics the fleet is judged on, and the per-environment
+// exceptions. The per-HOST exceptions live on the host's own page, because
+// that is where somebody is standing when they decide one box is different --
+// the same list component serves all three.
+function PostureScope() {
+  const [scope, setScope] = useState("fleet");
+  const [envs, setEnvs] = useState([]);
+  const [env, setEnv] = useState("");
+  const [rows, setRows] = useState([]);
+  const reload = useCallback(() => {
+    api.posturePolicy().then((d) => setRows(d.summary || [])).catch(() => {});
+  }, []);
+  useEffect(() => {
+    api.environments().then((e) => setEnvs(e || [])).catch(() => {});
+    reload();
+  }, [reload]);
+  useEffect(() => { if (scope === "env" && !env && envs.length) setEnv(envs[0]); },
+            [scope, env, envs]);
+
+  return (
+    <div className="card" style={{ maxWidth: 860 }}>
+      <p className="faint" style={{ marginTop: 0 }}>
+        A metric switched off is not shown on a host&rsquo;s posture page and cannot
+        make that host critical. This is not the same as suppressing a finding,
+        which keeps watching the metric and only accepts the result &mdash; use
+        Suppress on the row for that. The fleet setting applies everywhere;
+        an environment or a single host can override it.
+      </p>
+      <div className="row" style={{ gap: 8, alignItems: "center", marginBottom: 12 }}>
+        <span className="seg">
+          <button type="button" className={scope === "fleet" ? "on" : ""}
+                  onClick={() => setScope("fleet")}>Whole fleet</button>
+          <button type="button" className={scope === "env" ? "on" : ""}
+                  onClick={() => setScope("env")} disabled={!envs.length}>
+            One environment
+          </button>
+        </span>
+        {scope === "env" && (
+          <select value={env} onChange={(e) => setEnv(e.target.value)}>
+            {envs.map((e) => <option key={e} value={e}>{e}</option>)}
+          </select>
+        )}
+      </div>
+      {scope === "env" && !envs.length ? (
+        <div className="empty">No environments yet.</div>
+      ) : (
+        <PostureMetrics scope={scope} target={scope === "fleet" ? "" : env}
+                        onChanged={reload} />
+      )}
+      {rows.length > 0 && (
+        <div style={{ marginTop: 16 }}>
+          <div className="section-title" style={{ marginBottom: 4 }}>Where overrides exist</div>
+          {rows.map((r) => (
+            <div key={r.scope + ":" + r.target} className="faint" style={{ fontSize: 12.5 }}>
+              {r.scope === "fleet" ? "Whole fleet" : `${r.scope === "env" ? "Environment" : "Host"} ${r.target}`}
+              {" \u2014 "}{r.off.length} off
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 // Small labeled read-out row, so panels can show structured fields instead of a
 // raw JSON.stringify blob. Defensive: renders whatever value it's handed.

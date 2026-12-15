@@ -147,7 +147,7 @@ def _build(tmp_path, cfg):
     # Every component the view imports, staged rather than stubbed, so a new
     # import in the view fails this bundle naming the missing file.
     (src / "components").mkdir(parents=True, exist_ok=True)
-    for comp in ("CopyButton.jsx",):
+    for comp in ("CopyButton.jsx", "PostureMetrics.jsx"):
         shutil.copy2(FRONTEND / "src" / "components" / comp, src / "components" / comp)
     (src / "api.js").write_text(_STUB_API.replace("__CFG__", json.dumps(cfg)),
                                 encoding="utf-8")

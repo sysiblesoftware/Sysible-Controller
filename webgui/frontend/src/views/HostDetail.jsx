@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import SuppressMenu from "../components/SuppressMenu.jsx";
+import PostureMetrics from "../components/PostureMetrics.jsx";
 import { findSupp, describeSupp } from "../suppress.js";
 import { hypervisorBadge, hypervisorActionWarning, isHypervisor } from "../hypervisor.js";
 
@@ -405,7 +406,7 @@ function Row({ fullKey, label, value, hostId, posture, hyp, host, env, boot, sup
   );
 }
 
-function SectionCard({ section, posture, hyp, hostId, host, env, boot, supps, onOpen, canAct, onRefreshSoon, onSuppressed, onChanged }) {
+function SectionCard({ section, posture, hyp, hostId, host, env, boot, supps, policy, onOpen, canAct, onRefreshSoon, onSuppressed, onChanged }) {
   // Collect every present key within this section's categories: known keys keep
   // their friendly label and stated order; unknown ones are appended humanized.
   const rows = [];
@@ -421,11 +422,32 @@ function SectionCard({ section, posture, hyp, hostId, host, env, boot, supps, on
       if (!seen.has(fk)) rows.push({ fullKey: fk, label: humanize(key), value: val });
     }
   }
-  if (rows.length === 0) return null;
+  // Metrics this host is not judged on are not drawn at all -- that is the
+  // difference between the posture policy and a suppression, which leaves the
+  // row visible and only stops it counting. `policy` is undefined until it
+  // loads, and an absent policy means watch everything: a dashboard that hides
+  // rows because a fetch has not finished is worse than one that shows them.
+  const shown = policy ? rows.filter((r) => (policy[r.fullKey] || {}).on !== false) : rows;
+  if (shown.length === 0) {
+    // Say the section is switched off rather than leaving a hole where it was.
+    // An operator who turned Logging off should see that they did; one who did
+    // not should not be left wondering whether the gather failed.
+    if (rows.length && policy) {
+      return (
+        <div className="card" style={{ padding: "12px 14px", opacity: 0.55 }}>
+          <div className="section-title" style={{ marginBottom: 4 }}>{section.title}</div>
+          <div className="faint" style={{ fontSize: 12.5 }}>
+            Not watched on this host.
+          </div>
+        </div>
+      );
+    }
+    return null;
+  }
   return (
     <div className="card" style={{ padding: "12px 14px" }}>
       <div className="section-title" style={{ marginBottom: 6 }}>{section.title}</div>
-      {rows.map((r) => <Row key={r.fullKey} fullKey={r.fullKey} label={r.label} value={r.value}
+      {shown.map((r) => <Row key={r.fullKey} fullKey={r.fullKey} label={r.label} value={r.value}
                             hostId={hostId} posture={posture} hyp={hyp} host={host} env={env} boot={boot} supps={supps}
                             onOpen={onOpen} canAct={canAct} onRefreshSoon={onRefreshSoon}
                             onSuppressed={onSuppressed} onChanged={onChanged} />)}
@@ -499,7 +521,22 @@ function HostMetaPanel({ name, canAct }) {
           <label className="field"><span>Notes</span>
             <textarea value={draft.notes} onChange={(e) => setDraft({ ...draft, notes: e.target.value })}
                       rows={2} style={{ width: "100%" }} placeholder="Anything worth remembering about this host" /></label>
-          {err && <div className="error-box">{err}</div>}
+          {showMetrics && (
+        <div className="card" style={{ padding: "12px 14px", marginBottom: 12 }}>
+          <div className="section-title" style={{ marginBottom: 2 }}>
+            Metrics watched on {label || "this host"}
+          </div>
+          <p className="faint" style={{ fontSize: 12.5, marginTop: 0, marginBottom: 10 }}>
+            Off here means the row is not shown and the metric cannot make this host
+            critical. To accept a finding while still watching it, use Suppress on
+            the row instead. Set the fleet default in Settings &rarr; Posture Metrics.
+          </p>
+          <PostureMetrics scope="host" target={label} env={envName} canWrite={canAct}
+                          onChanged={loadPolicy} />
+        </div>
+      )}
+
+      {err && <div className="error-box">{err}</div>}
           <div className="row" style={{ gap: 8 }}>
             <button className="btn sm" onClick={save} disabled={busy}>{busy ? <span className="spin" /> : "Save"}</button>
             <button className="btn ghost sm" onClick={() => setEdit(false)}>Cancel</button>
@@ -527,6 +564,20 @@ export default function HostDetail({ hostId, label, onBack, onOpen, canAct = tru
     api.suppressions().then((d) => setSupps(d.suppressions || [])).catch(() => {});
   }, []);
   useEffect(() => { loadSupps(); }, [loadSupps]);
+
+  // Which metrics this host is judged on. Left NULL on a failure rather than
+  // defaulted to an empty object: an empty policy would read as "nothing is
+  // watched" and blank the page, where null means "do not filter yet".
+  const [policy, setPolicy] = useState(null);
+  const [showMetrics, setShowMetrics] = useState(false);
+  const envName = (data && data.environment) || "";
+  const loadPolicy = useCallback(() => {
+    if (!label) return;
+    api.posturePolicy(label, envName)
+      .then((d) => setPolicy(d.effective || null))
+      .catch(() => setPolicy(null));
+  }, [label, envName]);
+  useEffect(() => { loadPolicy(); }, [loadPolicy]);
 
   const [rebooting, setRebooting] = useState(false);
   const pollRef = useRef(null);
@@ -607,6 +658,11 @@ export default function HostDetail({ hostId, label, onBack, onOpen, canAct = tru
             </span>
           )}
           {data && data.environment && <span className="faint" style={{ fontSize: 12 }}>{data.environment}</span>}
+          <button className="btn ghost sm" onClick={() => setShowMetrics((v) => !v)}
+                  aria-pressed={showMetrics}
+                  title="Choose which posture metrics this host is judged on. Metrics switched off are not shown and cannot make it critical.">
+            Metrics&hellip;
+          </button>
           <button className="btn ghost sm" onClick={load} disabled={loading}>
             {loading ? <span className="spin" /> : "Refresh posture"}
           </button>
@@ -651,7 +707,7 @@ export default function HostDetail({ hostId, label, onBack, onOpen, canAct = tru
                       gap: 12, alignItems: "start" }}>
           {SECTIONS.map((s) => <SectionCard key={s.title} section={s} posture={posture} hyp={hyp}
                                             hostId={hostId} host={label} env={data && data.environment}
-                                            boot={(posture.os || {}).boot_epoch} supps={supps}
+                                            boot={(posture.os || {}).boot_epoch} supps={supps} policy={policy}
                                             onOpen={onOpen} canAct={canAct} onRefreshSoon={refreshAfterReboot}
                                             onSuppressed={() => { setSuppMsg(true); loadSupps(); }}
                                             onChanged={loadSupps} />)}

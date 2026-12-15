@@ -1626,12 +1626,34 @@ _CRITICAL_POSTURE_LABELS = {
 
 
 def _host_critical_reasons(flags, host_name, env, supps):
-    """Sev-1 posture signals that are firing on this host and not silenced by a
-    host- or env-scoped suppression. Returns the list of human labels; an empty
-    list means the host isn't currently critical."""
+    """Sev-1 posture signals that are firing on this host and not silenced.
+
+    TWO WAYS TO NOT BE CRITICAL, and they mean different things:
+
+      * a SUPPRESSION says this finding is accepted on this host or in this
+        environment -- the metric is still watched and still shown, it just
+        stops counting here;
+      * the POSTURE POLICY says this estate does not judge hosts on that metric
+        at all, so there is nothing to accept.
+
+    The policy is checked first because it is the cheaper answer and the more
+    absolute one: a metric nobody watches cannot be a reason for anything.
+    Returns the list of human labels; an empty list means the host isn't
+    currently critical.
+    """
+    from webgui import posture_policy
+    try:
+        not_judged = posture_policy.disabled_signals(host=host_name, env=env)
+    except Exception:  # noqa: BLE001
+        # A policy that cannot be read must not quietly make a fleet look
+        # healthy. Falling back to "judge everything" keeps the dashboard
+        # honest, which is the direction an unreadable config should fail in.
+        not_judged = set()
     reasons = []
     for key, label in _CRITICAL_POSTURE_LABELS.items():
         if flags.get(key) is not True:
+            continue
+        if key in not_judged:
             continue
         suppressed = any(
             s.get("key") == key
@@ -4865,6 +4887,54 @@ def suppressions_add(body: dict, user: str = Depends(require_operator)):
 def suppressions_remove(supp_id: str, user: str = Depends(require_operator)):
     from webgui import suppressions
     return {"removed": suppressions.remove(supp_id)}
+
+
+# ----------------------------------------------------------------------
+# Posture policy -- which metrics this fleet is judged on. A sibling of the
+# suppressions above and deliberately not a fourth suppression type: see the
+# header of webgui/posture_policy.py for why the two are kept apart. Reading is
+# require_login (an auditor needs to know what is not being watched, arguably
+# more than anyone); changing it is require_operator.
+# ----------------------------------------------------------------------
+@app.get("/api/posture-policy")
+def posture_policy_get(host: str = "", env: str = "",
+                       user: str = Depends(require_login)):
+    from webgui import posture_policy as pp
+    return {
+        "catalogue": [{"section": title, "metrics": [
+            {"key": k, "label": lbl} for k, lbl in rows]}
+            for title, _cats, rows in pp.CATALOGUE],
+        "stored": pp.read(),
+        "summary": pp.summary(),
+        # Only meaningful when a host or env was named; harmless otherwise,
+        # and it saves the console a second round trip on the host page.
+        "effective": pp.effective(host=host or None, env=env or None),
+        "scopes": list(pp.SCOPES),
+    }
+
+
+@app.put("/api/posture-policy")
+def posture_policy_set(body: dict, user: str = Depends(require_operator)):
+    from webgui import posture_policy as pp
+    on = body.get("on")
+    if on is not None and not isinstance(on, bool):
+        raise HTTPException(status_code=400,
+                            detail="`on` must be true, false, or null to inherit.")
+    try:
+        return {"effective": pp.set_metric(
+            body.get("scope"), body.get("target"), body.get("key"), on)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/posture-policy/{scope}/{target}")
+def posture_policy_clear(scope: str, target: str,
+                         user: str = Depends(require_operator)):
+    from webgui import posture_policy as pp
+    try:
+        return {"cleared": pp.clear_target(scope, target)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def _parse_filehash(text):

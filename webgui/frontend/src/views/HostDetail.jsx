@@ -521,22 +521,7 @@ function HostMetaPanel({ name, canAct }) {
           <label className="field"><span>Notes</span>
             <textarea value={draft.notes} onChange={(e) => setDraft({ ...draft, notes: e.target.value })}
                       rows={2} style={{ width: "100%" }} placeholder="Anything worth remembering about this host" /></label>
-          {showMetrics && (
-        <div className="card" style={{ padding: "12px 14px", marginBottom: 12 }}>
-          <div className="section-title" style={{ marginBottom: 2 }}>
-            Metrics watched on {label || "this host"}
-          </div>
-          <p className="faint" style={{ fontSize: 12.5, marginTop: 0, marginBottom: 10 }}>
-            Off here means the row is not shown and the metric cannot make this host
-            critical. To accept a finding while still watching it, use Suppress on
-            the row instead. Set the fleet default in Settings &rarr; Posture Metrics.
-          </p>
-          <PostureMetrics scope="host" target={label} env={envName} canWrite={canAct}
-                          onChanged={loadPolicy} />
-        </div>
-      )}
-
-      {err && <div className="error-box">{err}</div>}
+          {err && <div className="error-box">{err}</div>}
           <div className="row" style={{ gap: 8 }}>
             <button className="btn sm" onClick={save} disabled={busy}>{busy ? <span className="spin" /> : "Save"}</button>
             <button className="btn ghost sm" onClick={() => setEdit(false)}>Cancel</button>
@@ -668,6 +653,21 @@ export default function HostDetail({ hostId, label, onBack, onOpen, canAct = tru
           </button>
         </div>
       </div>
+
+      {showMetrics && (
+        <div className="card" style={{ padding: "12px 14px", marginBottom: 12 }}>
+          <div className="section-title" style={{ marginBottom: 2 }}>
+            Metrics watched on {label || "this host"}
+          </div>
+          <p className="faint" style={{ fontSize: 12.5, marginTop: 0, marginBottom: 10 }}>
+            Off here means the row is not shown and the metric cannot make this host
+            critical. To accept a finding while still watching it, use Suppress on
+            the row instead. Set the fleet default in Settings &rarr; Posture Metrics.
+          </p>
+          <PostureMetrics scope="host" target={label} env={envName} canWrite={canAct}
+                          onChanged={loadPolicy} />
+        </div>
+      )}
 
       {err && <div className="error-box">{err}</div>}
       {suppMsg && (

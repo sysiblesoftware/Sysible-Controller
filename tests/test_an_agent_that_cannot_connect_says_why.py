@@ -262,10 +262,20 @@ def test_the_route_refuses_a_bundle_its_pin_cannot_authenticate(
     from conftest import key_headers
     import backend.db as db
     from backend import agent_bundle
+    from backend import tls_manager as _tls
 
     crt = _cert(tmp_path, "DNS:localhost,IP:127.0.0.1,IP:172.18.0.4")
     db.set_controller_config("", "172.16.100.135", "ip", 9000)
     monkeypatch.setattr(agent_bundle, "_trust_cert_path", lambda: crt)
+    # THE ROUTE NAME-CHECKS THE LEAF, not the anchor (remote_routes.py: it reads
+    # tls_manager.CERT_FILE and only falls back to _trust_cert_path() when that
+    # file does not exist). Patching the anchor alone left the route reading
+    # whatever leaf happened to be in certs/ -- a gitignored directory that no
+    # test writes and the controller itself does, so its presence and its SAN
+    # depend on whether the app was ever started in this checkout. Both are
+    # pinned, so the certificate under test is this test's own whichever of the
+    # two the route decides to read.
+    monkeypatch.setattr(_tls, "CERT_FILE", crt)
     # bundle_addresses SELF-HEALS a private address that is not a live NIC here,
     # so without this the route is asked about a detected test IP and the guard
     # under test is never the thing being measured.
@@ -283,10 +293,20 @@ def test_the_route_still_mints_when_the_pin_covers_the_address(
     from conftest import key_headers
     import backend.db as db
     from backend import agent_bundle
+    from backend import tls_manager as _tls
 
     crt = _cert(tmp_path, "DNS:localhost,IP:127.0.0.1,IP:172.16.100.135")
     db.set_controller_config("", "172.16.100.135", "ip", 9000)
     monkeypatch.setattr(agent_bundle, "_trust_cert_path", lambda: crt)
+    # THE ROUTE NAME-CHECKS THE LEAF, not the anchor (remote_routes.py: it reads
+    # tls_manager.CERT_FILE and only falls back to _trust_cert_path() when that
+    # file does not exist). Patching the anchor alone left the route reading
+    # whatever leaf happened to be in certs/ -- a gitignored directory that no
+    # test writes and the controller itself does, so its presence and its SAN
+    # depend on whether the app was ever started in this checkout. Both are
+    # pinned, so the certificate under test is this test's own whichever of the
+    # two the route decides to read.
+    monkeypatch.setattr(_tls, "CERT_FILE", crt)
     monkeypatch.setattr(agent_bundle, "bundle_addresses", lambda c: ["172.16.100.135"])
     r = controller.get("/remote/agent-bundle", headers=key_headers())
     assert r.status_code == 200, r.text

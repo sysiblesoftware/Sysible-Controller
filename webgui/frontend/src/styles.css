@@ -1349,3 +1349,76 @@ table.compact th, table.compact td { padding: 3px 6px; font-size: var(--fs-sm); 
 .metric-seg .btn { padding: var(--sp-0) var(--sp-2); font-size: var(--fs-sm);
                    border-radius: var(--r-sm); }
 .metric-seg .btn.on { border-color: var(--accent); }
+
+/* ======================= Phone ===========================================
+   Everything above this is a desktop console: a 216px rail that never shrinks
+   (.rail is flex-shrink: 0 inside a flex .shell) and a dozen grids whose
+   NARROWEST rule fires at 720px or 900px. A phone in portrait is about 390px,
+   so all of it was still in force -- the rail took 216 of the 390 and the
+   content wrapped one word per line in the 170 that were left. Reported with a
+   screenshot of exactly that: "Fleet / no / critical / findings" stacked down
+   the page, "Run posture scan" on three lines.
+
+   This is a FLOOR, not another per-component tweak. Below this width nothing
+   is multi-column and nothing keeps a width it cannot give up. The components
+   are listed rather than wildcarded so each one stays a decision somebody can
+   read back.
+   ====================================================================== */
+@media (max-width: 560px) {
+  /* The rail stops being a column and becomes a strip you can swipe. A drawer
+     would be tidier and needs JavaScript, a focus trap and an escape key; a
+     strip needs none of that and keeps every destination one tap away. */
+  /* min-width: 0 is the whole fight. A flex item defaults to min-width:auto,
+     so the rail's row of nav buttons sets a floor its parent must honour --
+     the strip scrolls as asked AND the page grows by the overflow anyway. The
+     browser measured 84px of it. */
+  .shell { flex-direction: column; height: auto; max-width: 100%; min-width: 0; }
+  .shell > *, .main { min-width: 0; max-width: 100%; }
+  .rail {
+    width: 100%; flex-shrink: 1; flex-direction: row; align-items: center;
+    border-right: none; border-bottom: 1px solid var(--border);
+    gap: var(--sp-2); padding: 8px 12px;
+    overflow-x: auto; overflow-y: hidden; -webkit-overflow-scrolling: touch;
+  }
+  .rail-nav { flex-direction: row; gap: var(--sp-1); }
+  .rail-item { width: auto; white-space: nowrap; padding: 8px 10px;
+               border-left: none; border-bottom: 2px solid transparent; }
+  .rail-item.active { border-bottom-color: var(--accent); }
+  /* Section headings order a vertical list. In a horizontal strip they are
+     obstacles between the things being reached for. */
+  .rail-group { display: none; }
+  .rail-brand { padding: 0 10px 0 0; flex-shrink: 0; }
+
+  /* Nothing is multi-column. */
+  .metric-row, .tool-grid, .cards, .three-pane, .he-portal-grid, .ug-tiles,
+  .d3l-grid, .d3l-cmpwrap, .d3l-sbs-head, .d3l-sbs-row,
+  .three-pane.ug-3col { grid-template-columns: 1fr; }
+  .three-pane, .three-pane.ug-3col { height: auto; }
+  .three-pane > .host-pane, .tool-flex > .host-pane {
+    width: 100%; border-right: none; border-bottom: 1px solid var(--border);
+    padding-right: 0; padding-bottom: 12px; }
+
+  /* ...and nothing holds a fixed width. */
+  .he-2col { flex-direction: column; }
+  .he-2col .he-hosts { width: 100%; max-height: 50vh; }
+  .tool-flex { flex-direction: column; }
+  .term-find { width: 100%; }
+
+  /* A table is the one thing that genuinely cannot reflow, so it scrolls
+     inside its own panel rather than making the PAGE scroll sideways -- which
+     is what turns a cramped layout into an unreadable one. */
+  .panel, .card { overflow-x: auto; padding: var(--sp-3); }
+  /* Host ids, paths and fingerprints wrap instead of widening the page.
+     overflow-wrap ALONE DOES NOTHING HERE: .host-row .meta is white-space:
+     nowrap so the text cannot break anywhere, and a 40-character fingerprint
+     set the min-content width of the row -- which every ancestor then
+     stretched to match. The browser measured the page at 474px on a 390px
+     screen, and the overflow came from one span. */
+  .panel, .card { overflow-wrap: anywhere; }
+  .host-row { flex-wrap: wrap; }
+  .host-row .host-name, .host-row .meta {
+    white-space: normal; overflow-wrap: anywhere; min-width: 0; }
+
+  /* 9px of padding is a comfortable mouse target and a mean one for a thumb. */
+  .btn, button, .tabs button, .rail-item { min-height: 40px; }
+}

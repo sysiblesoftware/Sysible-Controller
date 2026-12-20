@@ -178,6 +178,69 @@ class _RedactAgentSecretFilter(_logging.Filter):
 _logging.getLogger("uvicorn.access").addFilter(_RedactAgentSecretFilter())
 
 
+# ---- the Controller's own recent log --------------------------------------
+#
+# /controller-log shelled out to `journalctl -u sysible-backend` and answered
+# "(journalctl not available on this host)" when that failed. On the
+# CONTAINERISED platform -- which is how SLOP ships -- that is every time: the
+# image is python:3.12-slim, there is no systemd in it and no journal to read.
+# So the one view an operator opens to find out what the Controller is doing
+# replied with a sentence about a tool that was never going to be there, and
+# the docstring asserted "the backend runs under systemd" as though it settled
+# the matter.
+#
+# The Controller keeps its own tail instead. A bounded ring in memory, filled
+# by a logging handler: it costs nothing, and it reads the same under systemd,
+# under compose, and when somebody runs the app by hand.
+import collections as _collections
+
+_LOG_RING_MAX = max(100, int(os.getenv("SYSIBLE_LOG_RING", "2000")))
+_log_ring = _collections.deque(maxlen=_LOG_RING_MAX)
+
+
+class _RingHandler(_logging.Handler):
+    """Keeps the last _LOG_RING_MAX formatted records, and never raises: a
+    logging handler that throws takes out the thing it was there to watch."""
+
+    def emit(self, record):
+        try:
+            _log_ring.append(self.format(record))
+        except Exception:
+            pass
+
+
+def _install_log_ring() -> None:
+    h = _RingHandler()
+    h.setFormatter(_logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s", "%Y-%m-%dT%H:%M:%S"))
+    # THE SAME REDACTION the access log gets. A ring quietly keeping the
+    # secrets the log is careful not to print would be worse than no ring.
+    h.addFilter(_RedactAgentSecretFilter())
+    for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        lg = _logging.getLogger(name)
+        if not any(isinstance(x, _RingHandler) for x in lg.handlers):
+            lg.addHandler(h)
+
+
+_install_log_ring()
+
+
+def _journal_tail(unit: str, lines: int) -> str:
+    """The last `lines` of a systemd unit's journal, or "" when there is no
+    journal to read. Returns the empty string rather than an explanation: the
+    caller decides what to do about it, and "journalctl is missing" is not log
+    output and must never be shown as though it were."""
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["journalctl", "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
 def _max_request_bytes() -> int:
     """Global request-body ceiling for the controller API. The high-volume agent
     endpoints (heartbeat, task result, metrics) otherwise accept an
@@ -2772,26 +2835,26 @@ def health_warnings_route():
 
 @app.get("/controller-log", dependencies=[Depends(require_api_key), Depends(require_superuser)])
 def get_controller_log_route(lines: int = 400):
-    """Recent controller (sysible-backend) log lines from the journal, for
-    the Live Activity & Logs view. The backend runs under systemd, so it can
-    read its own journal."""
-    import subprocess
+    """Recent controller log lines for the Live Activity & Logs view.
+
+    TWO PLACES THIS CAN COME FROM, and which one is right depends on how the
+    Controller was started. Under systemd -- the ISO and bare-metal install --
+    the journal has it. In a container, which is how the platform ships, there
+    is no systemd and no journalctl, and this view used to answer with that
+    fact instead of with any logs. The journal is asked first so a systemd
+    install behaves exactly as it did; everywhere else the Controller's own
+    ring is the log.
+    """
     lines = max(1, min(int(lines), 5000))
-    try:
-        proc = subprocess.run(
-            ["journalctl", "-u", "sysible-backend", "-n", str(lines), "--no-pager", "-o", "short-iso"],
-            capture_output=True, text=True, timeout=10,
-        )
-        out = proc.stdout or proc.stderr
-        if proc.returncode != 0 and not proc.stdout:
-            out = (f"(could not read journal: {proc.stderr.strip() or 'journalctl failed'})\n"
-                   "If the controller wasn't started via systemd, use "
-                   "'journalctl -u sysible-backend' or 'sysible_controller logs'.")
-    except FileNotFoundError:
-        out = "(journalctl not available on this host)"
-    except subprocess.TimeoutExpired:
-        out = "(timed out reading the journal)"
-    return {"log": out}
+    out = _journal_tail("sysible-backend", lines)
+    if out.strip():
+        return {"log": out, "source": "journal"}
+    ring = list(_log_ring)[-lines:]
+    if ring:
+        return {"log": "\n".join(ring), "source": "controller"}
+    # Genuinely nothing yet -- say that, rather than naming a tool.
+    return {"log": "(the controller has not logged anything yet)",
+            "source": "controller"}
 
 
 # =========================================================
@@ -3686,7 +3749,11 @@ def _read_update_log(lines=0):
             out = f"(no update output yet: {proc.stderr.strip() or 'journalctl returned nothing'})"
         return out
     except FileNotFoundError:
-        return "(journalctl not available on this host)"
+        # No journal either -- in a container there never was one. Point at
+        # where the output actually is instead of naming a missing tool.
+        return ("(no update log on disk, and this Controller has no systemd "
+                "journal — it is running in a container. The update output is "
+                "on the container's own log: `sysiblectl controller logs`.)")
     except subprocess.TimeoutExpired:
         return "(timed out reading the update log)"
 

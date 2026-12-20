@@ -3562,6 +3562,21 @@ def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Reques
             r = _dispatch_one(e, item["command"], "command", None, token, desc,
                               needs_sudo=True, want_root=True)
             out = (r.get("stdout") or "") + (r.get("stderr") or "")
+            # THE REASON WE NEVER RAN IT IS NOT "no output".
+            #
+            # _dispatch_one has three paths that hand back empty streams with
+            # the real cause in `error`: the dispatch raised, the agent channel
+            # refused, or the agent never answered ("timed out waiting for
+            # agent"). Only stdout and stderr were read here, so that cause was
+            # dropped on the floor and Baseline was posted an empty string --
+            # which it then described, accurately and uselessly, as "salt-call
+            # produced no output". Reported as nine hosts "done" in one second
+            # and nine states "could not run".
+            #
+            # A command that never started has not produced no output. It has a
+            # reason, and this is the only place that still has it.
+            if not out.strip() and r.get("error"):
+                out = f"[controller] {r['error']}"
             try:
                 res = baseline.report(item["run_id"], out, preview=preview)
             except baseline.BaselineUnavailable as exc:

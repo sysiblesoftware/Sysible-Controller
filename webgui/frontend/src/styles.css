@@ -203,6 +203,13 @@
   --green: #2f8a37;        /* deeper greens so status text/dots read on white */
   --green-bright: #2f9e4a;
   --red: #d23a30;
+  /* THE ERROR TEXT WAS NEVER DARKENED. --red was, --green was, --amber was,
+     and --error-text -- the colour every .error-box in the console writes in --
+     kept the dark theme's #f3a9a3: a pale pink chosen to sit on #1b1f27, used
+     on the pale pink fill of the box. Every failure the Controller reported in
+     light mode was close to unreadable, which is the one message that has to
+     be read. Noticed rendering the log-server report, not from the code. */
+  --error-text: #9b2520;
   --amber: #b9791a;
   --row-hover: #eef2f8;
   --shadow: rgba(20,30,50,0.14);

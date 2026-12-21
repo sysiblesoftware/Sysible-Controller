@@ -193,3 +193,109 @@ def test_the_flashback_rename_did_not_reach_css_values():
         f"'flashback' is being used as a CSS value at {hits} — the rename hit "
         "the 'baseline' keyword, not just the product name"
     )
+
+
+# ---------------------------------------------------------------------------
+# A token re-toned for one theme and not the other
+# ---------------------------------------------------------------------------
+#
+# The same shape as defect 2 above, found again and the expensive way -- by
+# rendering a report rather than by reading the file.
+#
+# The light theme darkens --red, --green, --amber and the whole icon ramp "so
+# status text/dots read on white". It never darkened --error-text, which is the
+# colour EVERY .error-box in this console writes its message in. So the dark
+# theme's #f3a9a3 -- a pale pink picked to sit on #1b1f27 -- was being written
+# on the pale pink fill of the box, and every failure the Controller reported
+# in light mode was close to unreadable. The one message that has to be read.
+#
+# Checked as contrast rather than as "is it overridden", because the question
+# is whether somebody can read it, and a token overridden with another pale
+# value would pass the weaker test.
+
+_BOXES = [
+    (".error-box", "--error-text"),
+    (".ok-box", "--text"),
+    (".warn-box", "--text"),
+]
+
+
+# COMMENTS OUT FIRST. The block that defines the dark tokens is introduced by a
+# comment explaining the two axes, and that comment names `data-theme="light"`.
+# Parsed with the comments in, the dark block reads as a light one and the dark
+# theme comes out missing nine tokens -- including the one this is here to
+# check. The same class of mistake as a `*/` inside a comment ending it early,
+# which has cost this platform a whole stylesheet once already.
+_NO_COMMENTS = re.sub(r"/\*.*?\*/", " ", CSS, flags=re.S)
+
+
+def _theme_tokens(theme):
+    """Every --token the given theme resolves to, dark values then light."""
+    out = {}
+    # Default :root blocks first, then the light overrides on top.
+    blocks = []
+    for m in re.finditer(r"(:root[^{]*)\{([^}]*)\}", _NO_COMMENTS):
+        sel, body = m.group(1), m.group(2)
+        is_light = 'data-theme="light"' in sel
+        if theme == "light" or not is_light:
+            blocks.append((is_light, body))
+    for is_light, body in sorted(blocks, key=lambda b: b[0]):
+        for name, val in re.findall(r"(--[\w-]+)\s*:\s*([^;]+);", body):
+            out[name] = val.strip()
+    return out
+
+
+def _rgb(value, tokens, depth=0):
+    """A colour literal or a var() chain, as (r, g, b) plus alpha."""
+    value = value.strip()
+    m = re.match(r"var\((--[\w-]+)\)", value)
+    if m and depth < 8:
+        return _rgb(tokens[m.group(1)], tokens, depth + 1)
+    m = re.match(r"#([0-9a-fA-F]{6})$", value)
+    if m:
+        n = int(m.group(1), 16)
+        return (n >> 16 & 255, n >> 8 & 255, n & 255), 1.0
+    m = re.match(r"rgba?\(([^)]*)\)", value)
+    if m:
+        parts = [p.strip() for p in m.group(1).split(",")]
+        rgb = tuple(int(float(p)) for p in parts[:3])
+        return rgb, (float(parts[3]) if len(parts) > 3 else 1.0)
+    raise AssertionError(f"cannot read the colour {value!r}")
+
+
+def _over(fg, alpha, bg):
+    return tuple(round(f * alpha + b * (1 - alpha)) for f, b in zip(fg, bg))
+
+
+def _luminance(rgb):
+    def chan(c):
+        c = c / 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (chan(c) for c in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast(a, b):
+    la, lb = _luminance(a), _luminance(b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+@pytest.mark.parametrize("theme", ["dark", "light"])
+@pytest.mark.parametrize("selector,text_token", _BOXES)
+def test_a_report_box_can_be_read_in_both_themes(theme, selector, text_token):
+    tokens = _theme_tokens(theme)
+    rule = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", _NO_COMMENTS)
+    assert rule, f"{selector} is not defined at all"
+    body = rule.group(1)
+    fill = re.search(r"background:\s*([^;]+);", body)
+    assert fill, f"{selector} has no background"
+    panel, _ = _rgb(tokens["--panel"], tokens)
+    tint, alpha = _rgb(fill.group(1), tokens)
+    behind = _over(tint, alpha, panel)
+    ink, _ = _rgb(tokens[text_token], tokens)
+    ratio = _contrast(ink, behind)
+    assert ratio >= 4.5, (
+        f"{theme}: {selector} writes {tokens[text_token]} on "
+        f"{'#%02x%02x%02x' % behind} -- {ratio:.1f}:1, under AA. "
+        f"--error-text sat at 1.6:1 on white for months this way.")

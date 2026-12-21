@@ -75,6 +75,8 @@ def test_every_api_route_has_a_caller():
         # the fleet, so Baseline names hosts and this route installs Salt on
         # them. The caller is another service, not this console.
         "/api/baseline/prepare": "Sysible Baseline's \u201cPrepare hosts\u201d button",
+        "/api/trust-certificate/distribute":
+            "Settings \u2192 TLS, the \u201cPush to all hosts\u201d button",
     }
     client = ""
     for d in ("webgui/frontend/src", "client", "webgui"):

@@ -1430,12 +1430,75 @@ function MyAccount() {
   );
 }
 
+// What a trust-certificate push actually did, per host. Rendered where the
+// button is, not as a toast: the run is slow, the answer is long, and the only
+// part that matters is which hosts did NOT take it.
+function TrustPushReport({ r, onClose }) {
+  const rows = r.results || [];
+  const bad = rows.filter((x) => !x.ok);
+  return (
+    <div className="card" style={{ marginTop: 10, borderLeft: `3px solid var(--${bad.length ? "red" : "accent"})` }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <strong>Pushed to {r.pushed} of {r.total}</strong>
+        {bad.length > 0 && <span className="error-text">{bad.length} did not take it</span>}
+        <button className="btn sm ghost" style={{ marginLeft: "auto" }} onClick={onClose}>Dismiss</button>
+      </div>
+      {r.fingerprint &&
+        <div className="faint mono" style={{ fontSize: 11, marginTop: 6, wordBreak: "break-all" }}>
+          {r.fingerprint}
+        </div>}
+      {bad.length > 0 &&
+        <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          {bad.map((x) => {
+            const lines = String(x.detail || "").split("\n").filter((l) => l.trim());
+            const why = lines.length ? lines[lines.length - 1] : "no output";
+            return (
+              <div key={x.host_id}>
+                <span className="mono">{x.host}</span>
+                <div className="faint" style={{ fontSize: 12, lineHeight: 1.5 }}>{why}</div>
+                {lines.length > 1 &&
+                  <details style={{ marginTop: 4 }}>
+                    <summary className="faint" style={{ fontSize: 12, cursor: "pointer" }}>What the host said</summary>
+                    <pre className="log" style={{ marginTop: 6, maxHeight: 220, overflow: "auto" }}>{x.detail}</pre>
+                  </details>}
+              </div>
+            );
+          })}
+        </div>}
+      {bad.length === 0 &&
+        <div className="faint" style={{ fontSize: 12, marginTop: 6 }}>
+          Every host now trusts this certificate and its agent has been restarted.
+        </div>}
+    </div>
+  );
+}
+
 function Tls() {
   const [info, setInfo] = useState(null);
   const [cert, setCert] = useState(null); const [key, setKey] = useState(null); const [chain, setChain] = useState(null);
   const [err, setErr] = useErr(); const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
+  // The last push's per-host answer. "14 of 16" cannot say which two still
+  // trust the old certificate, and those two are the whole point.
+  const [push, setPush] = useState(null); const [pushing, setPushing] = useState(false);
   function load() { api.tlsInfo().then(setInfo).catch((e) => setErr(e.message)); }
   useEffect(() => { load(); }, []);
+
+  async function pushTrust() {
+    // Replacing what a host trusts about this controller is also the channel
+    // you would use to put it right, so it is asked for rather than assumed.
+    if (!window.confirm(
+      "Push this controller's trust certificate to every enrolled host?\n\n" +
+      "Each host gets the certificate written to /etc/sysible/controller.crt " +
+      "using the sudo password stored for your account, and its agent is " +
+      "restarted so it picks the new anchor up.\n\n" +
+      "A host whose certificate cannot be written keeps the one it has.")) return;
+    setPushing(true); setErr(""); setMsg(""); setPush(null);
+    try {
+      const r = await api.distributeTrustCert([]);
+      setPush(r);
+    } catch (e) { setErr(e.message); }
+    finally { setPushing(false); }
+  }
   async function install(e) {
     e.preventDefault();
     // Enrolled agents PIN the controller's current certificate. Replacing it and
@@ -1450,7 +1513,7 @@ function Tls() {
       "(e.g. re-run the agent bundle, or copy it to the pinned cert path), then restart " +
       "the controller.\n\nContinue?")) return;
     setBusy(true); setErr(""); setMsg("");
-    try { await api.installCertificate(cert, key, chain); setMsg("Certificate installed. Download the Trust Certificate above and redistribute it to every agent host, then restart the controller for it to take effect."); load(); }
+    try { await api.installCertificate(cert, key, chain); setMsg("Certificate installed. Use \u201cPush to all hosts\u201d above to give every host the new anchor, then restart the controller for it to take effect."); load(); }
     catch (e2) { setErr(e2.message); }
     finally { setBusy(false); }
   }
@@ -1482,15 +1545,24 @@ function Tls() {
               </>
             )}
         </div>
-        <a className="btn sm ghost" style={{ marginTop: 10 }} href={api.trustCertUrl()}>Download Trust Certificate</a>
+        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+          <a className="btn sm ghost" href={api.trustCertUrl()}>Download Trust Certificate</a>
+          {/* The thing the warning below used to tell the operator to do by
+              hand, at the exact moment the fleet has stopped talking to the
+              controller. One request, one dispatch per host, in parallel. */}
+          <button className="btn sm" onClick={pushTrust} disabled={pushing}>
+            {pushing ? <span className="spin" /> : "Push to all hosts"}
+          </button>
+        </div>
+        {push && <TrustPushReport r={push} onClose={() => setPush(null)} />}
       </div>
       <form className="card" onSubmit={install}>
         <strong>Install Custom Certificate</strong>
         <p className="faint" style={{ marginTop: 4 }}>Upload a certificate + private key (and optional chain) to replace the self-signed cert.</p>
         <div className="error-box" style={{ marginTop: 8 }} role="note">
-          ⚠ Enrolled agents pin the current certificate. After replacing it, download the
-          Trust Certificate and redistribute it to every host, then restart the controller —
-          otherwise agents will fail to connect until they have the new bundle.
+          ⚠ Enrolled agents pin the current certificate. After replacing it, use
+          <b> Push to all hosts</b> above to give every host the new anchor, then restart the
+          controller — otherwise agents will fail to connect until they have it.
         </div>
         <label className="field"><span>Certificate (.crt/.pem) *</span><input type="file" onChange={(e) => setCert(e.target.files[0] || null)} /></label>
         <label className="field"><span>Private key (.key) *</span><input type="file" onChange={(e) => setKey(e.target.files[0] || null)} /></label>

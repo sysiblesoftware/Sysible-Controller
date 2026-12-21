@@ -934,14 +934,109 @@ def _salt_refresh(mgr: str) -> str:
 
 
 def _salt_install_one(mgr: str, pkg: str) -> str:
+    """One install attempt, with what the package manager said KEPT.
+
+    Every attempt used to end in `>/dev/null 2>&1`, so the one thing that
+    explains a failure — no network, no such package, an expired repo key, a
+    404 on a mirror — was discarded at the moment it was produced. All the
+    script could then say was "the package manager ran, but salt-call is still
+    not on PATH", which is true of every one of those causes and distinguishes
+    none of them. Nine hosts reported exactly that and the operator had nowhere
+    to go next.
+
+    The output goes to $SALT_LOG instead, appended so a cascade of attempts
+    keeps all of them, and it is printed only if the host ends up WITHOUT Salt.
+    A successful install stays quiet: apt's progress chatter is not something
+    anybody needs on the way past.
+    """
     if mgr == "apt-get":
-        return (f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-                f"{pkg} >/dev/null 2>&1")
-    if mgr == "pacman":
-        return f"pacman -Sy --needed --noconfirm {pkg} >/dev/null 2>&1"
-    if mgr == "zypper":
-        return f"zypper --non-interactive install {pkg} >/dev/null 2>&1"
-    return f"{mgr} install -y {pkg} >/dev/null 2>&1"
+        cmd = f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {pkg}"
+    elif mgr == "pacman":
+        cmd = f"pacman -Sy --needed --noconfirm {pkg}"
+    elif mgr == "zypper":
+        cmd = f"zypper --non-interactive install {pkg}"
+    else:
+        cmd = f"{mgr} install -y {pkg}"
+    # The command is echoed into the log too: a bare error message does not say
+    # which of the three candidate packages produced it.
+    return (f'{{ echo "$ {cmd}"; {cmd} 2>&1; }} >>"$SALT_LOG" 2>&1')
+
+
+_TRUST_DIR = "/etc/sysible"
+_TRUST_PATH = f"{_TRUST_DIR}/controller.crt"
+
+
+def cmd_install_trust_cert(pem: str) -> str:
+    """Put this Controller's trust anchor on a host, and restart its agent.
+
+    Asked for as "There should be a 1 click option to push the trust cert to
+    all the hosts", because replacing the Controller's certificate made every
+    enrolled agent fail to connect until somebody downloaded the bundle and
+    copied it to each machine by hand — which the Settings page said to do, in
+    a red warning, with no way to do it.
+
+    WRITTEN BESIDE, VERIFIED, THEN MOVED INTO PLACE. A half-written or
+    truncated certificate at this path is worse than an out-of-date one: the
+    agent cannot verify the Controller, so it cannot be reached to fix it, and
+    the host is then only recoverable with physical or SSH access. openssl
+    parses the new file BEFORE anything replaces the working one, and the move
+    is atomic, so a host either keeps the cert it had or gets a whole valid new
+    one.
+
+    A PUBLIC CERTIFICATE, so it travels in the command itself. There is no
+    private key here and nothing secret about a trust anchor — it is the thing
+    the Controller hands to anyone who asks at /api/trust-certificate.
+
+    The agent restart is conditional and never fatal: a host with no agent is a
+    perfectly good place to have put the anchor ready for one, and saying "the
+    install failed" because there was no service to bounce would be false.
+    """
+    pem = (pem or "").strip()
+    if not pem:
+        raise ValueError("no certificate to install")
+    # The heredoc terminator must not occur in the body. It cannot — a PEM is
+    # base64 between BEGIN/END lines — but checking beats assuming for a string
+    # that is about to be interpolated into a shell script.
+    eof = "SYSIBLE_TRUST_EOF"
+    if eof in pem:
+        raise ValueError("certificate contains the heredoc terminator")
+    return "\n".join([
+        "set -e",
+        f"install -d -m 755 {_TRUST_DIR}",
+        f"cat > {_TRUST_PATH}.new <<'{eof}'",
+        pem,
+        eof,
+        # Parse it before it replaces anything.
+        f'if command -v openssl >/dev/null 2>&1; then '
+        f'if ! openssl x509 -in {_TRUST_PATH}.new -noout -subject >/dev/null 2>&1; then '
+        f'rm -f {_TRUST_PATH}.new; '
+        f'echo "The certificate did not arrive intact \u2014 openssl cannot read it, '
+        f'so the one already on this host was left alone." >&2; exit 1; fi; fi',
+        f"chmod 644 {_TRUST_PATH}.new",
+        f"mv -f {_TRUST_PATH}.new {_TRUST_PATH}",
+        # Trust stores, where the host keeps one. Best-effort: the agent reads
+        # the file above directly, and this only helps anything else on the box
+        # that talks to the Controller.
+        "if [ -d /usr/local/share/ca-certificates ]; then "
+        f"cp -f {_TRUST_PATH} /usr/local/share/ca-certificates/sysible-controller.crt "
+        "&& update-ca-certificates >/dev/null 2>&1 || true; "
+        "elif [ -d /etc/pki/ca-trust/source/anchors ]; then "
+        f"cp -f {_TRUST_PATH} /etc/pki/ca-trust/source/anchors/sysible-controller.crt "
+        "&& update-ca-trust extract >/dev/null 2>&1 || true; fi",
+        # ...and the agent, if there is one.
+        "restarted=no",
+        "if command -v systemctl >/dev/null 2>&1 && "
+        "systemctl list-unit-files sysible-agent.service >/dev/null 2>&1 && "
+        "systemctl is-enabled sysible-agent.service >/dev/null 2>&1; then "
+        "systemctl restart sysible-agent.service >/dev/null 2>&1 && restarted=yes; fi",
+        f'fp=$(openssl x509 -in {_TRUST_PATH} -noout -fingerprint -sha256 2>/dev/null '
+        f'| cut -d= -f2 || echo unknown)',
+        'if [ "$restarted" = yes ]; then '
+        f'echo "Trust certificate installed at {_TRUST_PATH} and the agent restarted. $fp"; '
+        'else '
+        f'echo "Trust certificate installed at {_TRUST_PATH}. No sysible-agent service '
+        f'on this host, so there was nothing to restart. $fp"; fi',
+    ])
 
 
 def cmd_install_salt() -> str:
@@ -973,6 +1068,19 @@ def cmd_install_salt() -> str:
         # host served by dnf for packages is served by dnf for Salt.
         _pkgmgr_detect_fragment() + ";",
         'echo "Installing Salt with $PKGMGR" >&2',
+        # Where each attempt's output goes.
+        #
+        # NO EXTERNAL BINARY. Everything here is a shell builtin or a
+        # redirection: $$ for a unique name, `:` with > to create and truncate.
+        # The first version used mktemp, rm and tail, which put three coreutils
+        # on the critical path of a script that until then needed only
+        # `command -v`, the package manager, and systemctl — and a host missing
+        # any of them would have failed with "rm: not found" instead of
+        # installing Salt. Nine tests caught it by running the script under a
+        # PATH holding nothing but the fake package manager, which is exactly
+        # what that harness is for.
+        'SALT_LOG=/tmp/sysible-salt-install.$$.log',
+        ': >"$SALT_LOG"',
     ]
     for mgr, pkgs in _SALT_PACKAGES.items():
         tries = " ".join(
@@ -984,9 +1092,22 @@ def cmd_install_salt() -> str:
     lines += [
         # THE ANSWER. Everything above is an attempt.
         'if ! command -v salt-call >/dev/null 2>&1; then '
-        'echo "The package manager ran, but salt-call is still not on PATH. '
-        'Salt may not be packaged for this distribution; install it by hand '
-        '(https://docs.saltproject.io) and apply again." >&2; exit 1; fi',
+        'echo "$PKGMGR ran and salt-call is still not on PATH. What it said is '
+        'below; Salt may simply not be packaged for this distribution, in which '
+        'case install it by hand (https://docs.saltproject.io) and apply again." >&2; '
+        # The reason, from the manager itself. Last 25 lines: the error is at
+        # the end, and a whole apt transcript in a console row helps nobody.
+        # Every attempt's command line and whatever it printed. The command
+        # lines are logged even when the manager says nothing, so "it ran these
+        # three and printed not one word" is itself a legible answer — which is
+        # usually a manager that could not start at all.
+        'echo "--- $PKGMGR output ---" >&2; '
+        # Read with the shell rather than `cat`/`tail`, for the reason above.
+        # The whole log, because a failed install's output is short — and
+        # whatever reads this truncates it anyway.
+        'while IFS= read -r __l; do echo "$__l" >&2; done <"$SALT_LOG"; '
+        ': >"$SALT_LOG"; exit 1; fi',
+        ': >"$SALT_LOG"',
         'if command -v systemctl >/dev/null 2>&1; then '
         'systemctl disable --now salt-minion >/dev/null 2>&1 || true; fi',
         'echo "Salt installed: $(salt-call --version 2>/dev/null || echo salt-call)"',

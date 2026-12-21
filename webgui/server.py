@@ -3570,8 +3570,8 @@ def _install_salt_on(entry, user, token) -> dict:
     and the one that is used less would be the one that rots.
     """
     from client import api as client_api
-    become = _baseline_become(entry, user)
-    blocker = _baseline_sudo_blocker(entry, user, become)
+    become = _stored_sudo(entry, user)
+    blocker = _sudo_blocker(entry, user, become)
     if blocker:
         # Installing a package needs root. Refusing here, by name, beats
         # dispatching something sudo will bounce and calling the result
@@ -3593,6 +3593,149 @@ def _install_salt_on(entry, user, token) -> dict:
         out = (out + "\n" if out else "") + r["error"]
     return {"ok": ok, "detail": out[-2000:] or
             ("Salt installed." if ok else "The install produced no output.")}
+
+
+def _current_trust_pem() -> str:
+    """The trust anchor this Controller hands out, as PEM text.
+
+    THE SAME BYTES /api/trust-certificate serves, fetched the same way. The
+    alternative — reading a file off this container's disk — would be reading a
+    different thing: the console is a BFF and the certificate lives with the
+    backend, so a path here would be either wrong or a second source of truth
+    for what the fleet is supposed to trust. Distributing anything but exactly
+    what the Controller presents is how a fleet ends up trusting a certificate
+    the Controller does not use.
+
+    Returns "" when there is no certificate yet, rather than raising: that is a
+    state the caller has to report, not an error.
+    """
+    tmpdir = Path(tempfile.mkdtemp(prefix="sysible-trust-push-"))
+    dest = tmpdir / "trust.crt"
+    try:
+        api.download_trust_certificate(str(dest))
+        return dest.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception as e:                  # noqa: BLE001
+        _log.warning("trust-certificate fetch for distribution failed: %s", e)
+        return ""
+    finally:
+        try:
+            dest.unlink(missing_ok=True); tmpdir.rmdir()
+        except Exception:
+            pass
+
+
+def _trust_fingerprint(pem: str) -> str:
+    """The SHA-256 of the certificate being pushed, so the console can show the
+    operator that what landed is what Settings says is current."""
+    try:
+        import base64 as _b64
+        import hashlib as _hl
+        body = "".join(l for l in (pem or "").splitlines()
+                       if l and not l.startswith("-----"))
+        der = _b64.b64decode(body, validate=False)
+        d = _hl.sha256(der).hexdigest().upper()
+        return ":".join(d[i:i + 2] for i in range(0, len(d), 2))
+    except Exception:                       # noqa: BLE001 - a label, never a failure
+        return ""
+
+
+def _push_trust_to(entry, user, token, pem) -> dict:
+    """Put the trust anchor on ONE host. {"ok", "detail"}; never raises."""
+    from client import api as client_api
+    become = _stored_sudo(entry, user)
+    blocker = _sudo_blocker(entry, user, become)
+    if blocker:
+        return {"ok": False, "detail": blocker}
+    try:
+        cmd = client_api.cmd_install_trust_cert(pem)
+    except ValueError as e:
+        return {"ok": False, "detail": str(e)}
+    try:
+        r = _dispatch_one(entry, cmd, "command", become, token,
+                          "Install trust certificate",
+                          needs_sudo=True, want_root=True,
+                          exec_timeout=120, poll_timeout=120)
+    except Exception as e:                  # noqa: BLE001 - one host must not sink the batch
+        return {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+    out = ((r.get("stdout") or "") + (r.get("stderr") or "")).strip()
+    ok = (r.get("code") == 0)
+    if not ok and r.get("error"):
+        out = (out + "\n" if out else "") + r["error"]
+    return {"ok": ok, "detail": out[-2000:] or
+            ("Installed." if ok else "The install produced no output.")}
+
+
+class TrustDistributeRequest(BaseModel):
+    """Which hosts to push to. Empty means every host the Controller knows."""
+    hosts: list[str] = []
+
+
+@app.post("/api/trust-certificate/distribute")
+def trust_certificate_distribute(body: TrustDistributeRequest, request: Request,
+                                 user: str = Depends(require_superuser_session)):
+    """Push this Controller's trust anchor to the fleet.
+
+    Asked for as "There should be a 1 click option to push the trust cert to
+    all the hosts. The hosts have a username and password stored for sudo."
+
+    Settings' TLS section offered Download and nothing else, under its own red
+    warning: "Enrolled agents pin the current certificate. After replacing it,
+    download the Trust Certificate and redistribute it to every host, then
+    restart the controller — otherwise agents will fail to connect until they
+    have the new bundle." That is a product telling an operator to do by hand
+    the one thing it is in the best position to do itself, at the exact moment
+    the fleet has stopped talking to it.
+
+    SUPERUSER, not operator. Replacing what a host trusts about this Controller
+    is a step above running a command on it: get it wrong and the agent can no
+    longer verify the Controller, which is also the channel you would use to
+    put it right.
+
+    Per-host results, always. "14 of 16" cannot say which two still trust the
+    old certificate, and those two are the whole point.
+    """
+    pem = _current_trust_pem()
+    if not pem:
+        raise HTTPException(
+            status_code=409,
+            detail="This Controller has no certificate on disk yet, so there is "
+                   "nothing to distribute.")
+
+    def _go():
+        entries = {e["id"]: e for e in dispatch.list_merged_hosts(agent_only=False)}
+        want = [h for h in (body.hosts or []) if h]
+        unknown = [h for h in want if h not in entries]
+        targets = ([entries[h] for h in want if h in entries] if want
+                   else list(entries.values()))
+        if not targets:
+            raise HTTPException(
+                status_code=404,
+                detail=("None of those hosts are enrolled." if want
+                        else "The Controller has no hosts enrolled."))
+        token = _session_token(request)
+        import concurrent.futures as _fut
+        results = {}
+        with _fut.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            futures = {pool.submit(_push_trust_to, e, user, token, pem): e
+                       for e in targets}
+            for fut in _fut.as_completed(futures):
+                e = futures[fut]
+                try:
+                    results[e["id"]] = fut.result()
+                except Exception as ex:     # noqa: BLE001
+                    results[e["id"]] = {"ok": False,
+                                        "detail": f"{type(ex).__name__}: {ex}"}
+        rows = [{"host_id": e["id"], "host": e.get("label") or e["id"],
+                 **results.get(e["id"], {"ok": False, "detail": "no result"})}
+                for e in targets]
+        rows += [{"host_id": h, "host": h, "ok": False,
+                  "detail": "the Controller does not know this host"} for h in unknown]
+        done = sum(1 for r in rows if r["ok"])
+        return {"results": sorted(rows, key=lambda r: (r["ok"], r["host"])),
+                "pushed": done, "failed": len(rows) - done, "total": len(rows),
+                "fingerprint": _trust_fingerprint(pem)}
+
+    return _wrap(lambda: _as_admin(request, _go))
 
 
 class BaselinePrepareRequest(BaseModel):
@@ -3659,8 +3802,13 @@ def baseline_prepare(body: BaselinePrepareRequest, request: Request,
     return _wrap(lambda: _as_admin(request, _go))
 
 
-def _baseline_become(entry, actor):
+def _stored_sudo(entry, actor):
     """The acting operator's stored sudo password for this host, or None.
+
+    NOT Baseline's, although Baseline is where the bug that produced it was
+    found. Anything in this file that has to become root on a managed host
+    resolves its password here — applying a state, installing Salt, and now
+    pushing the trust certificate.
 
     Every dispatch in this file resolves one from the store — and Baseline's four
     did not. They asked for needs_sudo=True and want_root=True while passing
@@ -3680,7 +3828,7 @@ def _baseline_become(entry, actor):
         return None
 
 
-def _baseline_sudo_blocker(entry, actor, become):
+def _sudo_blocker(entry, actor, become):
     """Why this host cannot be applied to at all, or "".
 
     Said HERE, in words that fit the console the operator is actually looking at:
@@ -3718,13 +3866,13 @@ def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Reques
     applied, failed, skipped = 0, 0, 0
     notes = []
     for e in targets:
-        become = _baseline_become(e, actor)
+        become = _stored_sudo(e, actor)
         try:
             todo = baseline.desired(e["id"], environment=e.get("environment") or "",
                                     preview=preview)
         except baseline.BaselineUnavailable as exc:
             raise HTTPException(status_code=exc.status, detail=exc.reason)
-        blocker = _baseline_sudo_blocker(e, actor, become)
+        blocker = _sudo_blocker(e, actor, become)
         if todo and blocker:
             # Report it against EVERY declared state rather than failing the run
             # with one line at the top: Baseline shows a verdict per state, and a
@@ -3824,7 +3972,7 @@ def _carry_out_baseline_actions(entry, actions, token, actor, item=None,
             # the operator believes is protecting them, doing nothing, is the one
             # failure this function already exists to make loud.
             _dispatch_one(entry, a["argument"], "command",
-                          _baseline_become(entry, actor), token,
+                          _stored_sudo(entry, actor), token,
                           f"Baseline rule '{a.get('rule')}': {a['argument']}"[:200],
                           needs_sudo=True, want_root=True)
         elif kind == "capture" and flashback.configured():
@@ -3870,7 +4018,7 @@ def _carry_out_baseline_actions(entry, actions, token, actor, item=None,
                 continue
             t2 = again[0]
             r2 = _dispatch_one(entry, t2["command"], "command",
-                               _baseline_become(entry, actor), token,
+                               _stored_sudo(entry, actor), token,
                                f"Baseline rule '{a.get('rule')}': reapply "
                                f"{item['state']} v{t2['version']}"[:200],
                                needs_sudo=True, want_root=True)

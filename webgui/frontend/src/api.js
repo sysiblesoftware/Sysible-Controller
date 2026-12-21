@@ -292,6 +292,12 @@ export const api = {
   localIps: () => req("/api/local-ips"),
   tlsInfo: () => req("/api/tls-info"),
   trustCertUrl: () => apiUrl("/api/trust-certificate"),
+  // Pushing the anchor to the fleet. A long timeout on purpose: this is one
+  // dispatch per host, run in parallel at the far end, and the slowest host
+  // decides when it is done.
+  distributeTrustCert: (hosts = []) =>
+    req("/api/trust-certificate/distribute",
+        { method: "POST", body: { hosts }, timeout: 300000 }),
   regenerateSelfSignedCert: () => req("/api/tls-regenerate-self-signed", { method: "POST" }),
   repairAgentTrust: (body) => req("/api/repair-agent-trust", { method: "POST", body }),
   installCertificate: (certFile, keyFile, chainFile) => {

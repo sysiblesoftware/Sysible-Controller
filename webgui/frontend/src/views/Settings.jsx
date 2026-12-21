@@ -1750,6 +1750,103 @@ const OFFLOAD_SOURCES = [
   ["automation", "Automation", "The controller's own read-only sweeps."],
 ];
 
+// MAKE THE COLLECTOR, instead of assuming somebody else already has.
+//
+// Asked for as "Make something where I can 'prepare' a logging server". The
+// panel beside this one could already send the activity log to a syslog
+// collector -- a Host field, a Transport, a Test button -- and nothing in the
+// product could make one, in a console whose entire job is preparing Linux
+// hosts. So the shipped feature quietly assumed a SIEM.
+//
+// IT FILLS THE HOST FIELD AND STOPS. One button that installs a daemon on a
+// host AND redirects the audit trail to it is two decisions wearing one
+// label; the operator still presses Save.
+function PrepareLogServer({ protocol, port, onPrepared }) {
+  const [hosts, setHosts] = useState([]);
+  const [host, setHost] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState(null);
+  const [err, setErr] = useErr();
+
+  useEffect(() => {
+    api.hosts().then((d) => setHosts(d.hosts || [])).catch((e) => setErr(e.message));
+  }, [setErr]);
+
+  // Honest about what it will not do, rather than failing at the far end.
+  const tls = protocol === "tls";
+
+  async function prepare() {
+    setErr(""); setReport(null); setBusy(true);
+    try {
+      const r = await api.prepareLogServer({ host, protocol, port });
+      setReport(r);
+      if (r && r.ok && r.address) onPrepared(r.address);
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(false); }
+  }
+
+  return (
+    <div className="panel">
+      <div className="section-title" style={{ marginTop: 0 }}>Prepare a log server</div>
+      <div className="faint" style={{ fontSize: 12, marginBottom: 10 }}>
+        Turns one of your own hosts into the collector: installs rsyslog, sets it
+        to receive on the transport and port above, files what arrives under
+        <span className="mono"> /var/log/sysible/remote/&lt;host&gt;/</span>, rotates
+        it weekly, and opens the port if ufw or firewalld is running. It uses the
+        sudo password stored for that host.
+      </div>
+      <label>
+        <span className="faint">Host</span>
+        <select value={host} onChange={(e) => setHost(e.target.value)}>
+          <option value="">Choose a host…</option>
+          {hosts.map((h) => (
+            <option key={h.id} value={h.id}>
+              {h.label || h.id}{h.address ? ` — ${h.address}` : ""}
+            </option>
+          ))}
+        </select>
+      </label>
+      {tls && (
+        <div className="warn-box" style={{ marginTop: 10, fontSize: 12 }}>
+          Transport is set to TLS. Preparing a TLS collector would mean putting a
+          server certificate and private key on that host, which is not a
+          decision for one button — prepare it for TCP and add TLS to its rsyslog
+          by hand.
+        </div>
+      )}
+      {err && <div className="error-box" style={{ marginTop: 10 }}>{err}</div>}
+      <button className="btn" style={{ marginTop: 12 }}
+              onClick={prepare} disabled={busy || !host || tls}>
+        {busy ? "Preparing…" : "Prepare this host"}
+      </button>
+      {report && (
+        <div className={report.ok ? "ok-box" : "error-box"} style={{ marginTop: 12 }}>
+          <div>
+            <b>{report.host}</b>{" "}
+            {report.ok
+              ? `is receiving ${report.protocol} on ${report.port}.`
+              : "was not prepared."}
+          </div>
+          {/* THE HOST'S OWN WORDS, not a summary of them. Which firewall it
+              found, whether a socket is actually listening, and -- when it
+              failed -- what the package manager or rsyslog said. */}
+          {report.detail && (
+            <pre className="mono" style={{
+              fontSize: 12, whiteSpace: "pre-wrap", marginTop: 8, marginBottom: 0,
+            }}>{report.detail}</pre>
+          )}
+          {report.ok && report.address && (
+            <div className="faint" style={{ fontSize: 12, marginTop: 8 }}>
+              Host filled in as {report.address} — press Save to start forwarding
+              there.
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function LogOffload() {
   const [cfg, setCfg] = useState(null);
   const [state, setState] = useState(null);
@@ -1952,6 +2049,9 @@ function LogOffload() {
           and let the controller keep only what the console needs.
         </div>
       </div>
+
+      <PrepareLogServer protocol={cfg.protocol || "udp"} port={cfg.port ?? 514}
+                        onPrepared={(address) => set("host", address)} />
     </div>
   );
 }

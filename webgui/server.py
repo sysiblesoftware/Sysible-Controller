@@ -4219,6 +4219,90 @@ def test_log_forwarding(body: dict, request: Request = None,
     return _wrap(lambda: _as_admin(request, lambda: api.test_log_forwarding(body)))
 
 
+class LogServerPrepareRequest(BaseModel):
+    """Which host to turn into a collector, and what it should listen for."""
+    host: str
+    protocol: str = "udp"
+    port: int = 514
+
+
+@app.post("/api/log-forwarding/prepare-server")
+def prepare_log_server(body: LogServerPrepareRequest, request: Request,
+                       user: str = Depends(require_superuser_session)):
+    """Make one of the fleet's own hosts into the syslog server.
+
+    Asked for as "Make something where I can 'prepare' a logging server".
+
+    The offload above could already SEND -- a cursor-keeping forwarder, a Host
+    field, a Test button -- and the product contained nothing that could MAKE
+    the thing it sends to. So the feature as shipped assumed a SIEM somebody
+    else had already built, in a console whose entire job is preparing Linux
+    hosts. This is the same one-click shape as Baseline's prepare and the
+    trust-certificate push: pick a host the Controller already has a sudo
+    password for, and let it do the work.
+
+    SUPERUSER, like the rest of this panel. Deciding where the audit trail is
+    kept is the same decision as deciding whether it is forwarded at all, and
+    this one also opens a listening port on a host.
+
+    IT REPORTS THE HOST'S OWN WORDS. The script checks its configuration before
+    restarting anything, puts the old one back if rsyslog rejects the new one,
+    and ends by looking for a listening socket -- so "prepared" here means the
+    host said it was, not that a command was dispatched.
+    """
+    from client import api as client_api
+    try:
+        cmd = client_api.cmd_prepare_log_server(body.protocol, body.port)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    def _go():
+        entries = {e["id"]: e for e in dispatch.list_merged_hosts(agent_only=False)}
+        entry = entries.get((body.host or "").strip())
+        if not entry:
+            raise HTTPException(
+                status_code=404,
+                detail="The Controller does not know a host called "
+                       f"{body.host!r}.")
+        become = _stored_sudo(entry, user)
+        blocker = _sudo_blocker(entry, user, become)
+        if blocker:
+            # Installing a package and writing to /etc needs root. Said here,
+            # by name, rather than dispatched for sudo to bounce.
+            return {"ok": False, "detail": blocker, "host": entry.get("label")
+                    or entry["id"], "host_id": entry["id"],
+                    "address": entry.get("address") or "",
+                    "protocol": body.protocol, "port": body.port}
+        try:
+            # The same budget Baseline's install gets, for the same reason: a
+            # package manager on a cold metadata cache is not quick.
+            r = _dispatch_one(entry, cmd, "command", become, _session_token(request),
+                              "Prepare syslog server",
+                              needs_sudo=True, want_root=True,
+                              exec_timeout=900, poll_timeout=900)
+        except Exception as e:              # noqa: BLE001
+            return {"ok": False, "detail": f"{type(e).__name__}: {e}",
+                    "host": entry.get("label") or entry["id"],
+                    "host_id": entry["id"], "address": entry.get("address") or "",
+                    "protocol": body.protocol, "port": body.port}
+        out = ((r.get("stdout") or "") + (r.get("stderr") or "")).strip()
+        ok = (r.get("code") == 0)
+        if not ok and r.get("error"):
+            out = (out + "\n" if out else "") + r["error"]
+        return {"ok": ok,
+                "detail": out[-4000:] or
+                ("Prepared." if ok else "The prepare produced no output."),
+                "host": entry.get("label") or entry["id"],
+                "host_id": entry["id"],
+                # What to put in the Host field above. The operator still
+                # presses Save: filling the field is help, and writing the
+                # setting behind their back is not.
+                "address": entry.get("address") or "",
+                "protocol": body.protocol, "port": body.port}
+
+    return _wrap(lambda: _as_admin(request, _go))
+
+
 @app.get("/api/controller-log")
 def controller_log(lines: int = 400, request: Request = None, user: str = Depends(require_login)):
     return _wrap(lambda: _as_admin(request, lambda: api.get_controller_log(lines=lines)))

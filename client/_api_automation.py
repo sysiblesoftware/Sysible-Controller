@@ -924,8 +924,13 @@ _SALT_PACKAGES = {
 }
 
 
-def _salt_refresh(mgr: str) -> str:
-    """Refresh package metadata, where the manager needs that as its own step."""
+def _pkg_refresh(mgr: str) -> str:
+    """Refresh package metadata, where the manager needs that as its own step.
+
+    Written for the Salt install and now shared with the log-server prepare:
+    two builders that put a package on a host with the same five managers want
+    the same two lines, and a second copy is a second place for a missing
+    `|| true` to hide."""
     if mgr == "apt-get":
         return "apt-get update -qq || true;"
     if mgr == "zypper":
@@ -933,7 +938,7 @@ def _salt_refresh(mgr: str) -> str:
     return ""          # dnf/yum refresh as part of install; pacman uses -Sy
 
 
-def _salt_install_one(mgr: str, pkg: str) -> str:
+def _pkg_install_one(mgr: str, pkg: str, log: str = '"$PKG_LOG"') -> str:
     """One install attempt, with what the package manager said KEPT.
 
     Every attempt used to end in `>/dev/null 2>&1`, so the one thing that
@@ -944,10 +949,10 @@ def _salt_install_one(mgr: str, pkg: str) -> str:
     none of them. Nine hosts reported exactly that and the operator had nowhere
     to go next.
 
-    The output goes to $SALT_LOG instead, appended so a cascade of attempts
-    keeps all of them, and it is printed only if the host ends up WITHOUT Salt.
-    A successful install stays quiet: apt's progress chatter is not something
-    anybody needs on the way past.
+    The output goes to the caller's log file instead, appended so a cascade of
+    attempts keeps all of them, and it is printed only if the host ends up
+    without the thing. A successful install stays quiet: apt's progress chatter
+    is not something anybody needs on the way past.
     """
     if mgr == "apt-get":
         cmd = f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {pkg}"
@@ -959,7 +964,7 @@ def _salt_install_one(mgr: str, pkg: str) -> str:
         cmd = f"{mgr} install -y {pkg}"
     # The command is echoed into the log too: a bare error message does not say
     # which of the three candidate packages produced it.
-    return (f'{{ echo "$ {cmd}"; {cmd} 2>&1; }} >>"$SALT_LOG" 2>&1')
+    return (f'{{ echo "$ {cmd}"; {cmd} 2>&1; }} >>{log} 2>&1')
 
 
 _TRUST_DIR = "/etc/sysible"
@@ -1060,6 +1065,7 @@ def cmd_install_salt() -> str:
     died on line 1 with "Syntax error: then unexpected". It also makes the job
     log legible to the operator who ends up reading it.
     """
+    SALT_LOG = '"$SALT_LOG"'
     lines = [
         "set -e",
         'if command -v salt-call >/dev/null 2>&1; then '
@@ -1085,10 +1091,10 @@ def cmd_install_salt() -> str:
     for mgr, pkgs in _SALT_PACKAGES.items():
         tries = " ".join(
             f'if ! command -v salt-call >/dev/null 2>&1; then '
-            f'{_salt_install_one(mgr, pkg)} || true; fi;'
+            f'{_pkg_install_one(mgr, pkg, SALT_LOG)} || true; fi;'
             for pkg in pkgs)
         lines.append(
-            f'if [ "$PKGMGR" = "{mgr}" ]; then {_salt_refresh(mgr)} {tries} fi')
+            f'if [ "$PKGMGR" = "{mgr}" ]; then {_pkg_refresh(mgr)} {tries} fi')
     lines += [
         # THE ANSWER. Everything above is an attempt.
         'if ! command -v salt-call >/dev/null 2>&1; then '
@@ -1111,5 +1117,259 @@ def cmd_install_salt() -> str:
         'if command -v systemctl >/dev/null 2>&1; then '
         'systemctl disable --now salt-minion >/dev/null 2>&1 || true; fi',
         'echo "Salt installed: $(salt-call --version 2>/dev/null || echo salt-call)"',
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------- a logging server
+#
+# Asked for as "Make something where I can 'prepare' a logging server".
+#
+# The Controller could already SEND its activity log to a syslog collector --
+# backend/log_forward.py, a cursor-keeping background forwarder with a Host
+# field in Settings -- and the product contained nothing that could MAKE one.
+# So the feature shipped assuming a SIEM somebody else had already built, which
+# in a fleet of Linux boxes managed by this very console is a strange thing to
+# assume.
+
+_COLLECTOR_CONF = "/etc/rsyslog.d/49-sysible-collector.conf"
+_COLLECTOR_DIR = "/var/log/sysible/remote"
+_COLLECTOR_ROTATE = "/etc/logrotate.d/sysible-collector"
+
+# 49, so it is read BEFORE the distribution's own 50-default.conf. The ruleset
+# below ends in `stop`, and a rule that stops has to run before the rules it is
+# stopping -- otherwise every received message also lands in the collector's
+# own /var/log/syslog, which is the mess this is meant to avoid.
+
+LOG_SERVER_PROTOCOLS = ("udp", "tcp")
+
+
+def _collector_conf(protocol: str, port: int) -> str:
+    """The rsyslog configuration this installs, as text.
+
+    THE HOSTNAME ON THE WIRE DECIDES A FILE PATH, and nothing about a syslog
+    datagram is authenticated -- anybody who can reach the port can claim any
+    hostname they like, including `../../etc`. `secpath-replace` is rsyslog's
+    own answer to exactly that: it replaces the characters that would let a
+    property escape its directory. It is not optional decoration.
+    """
+    mod = "imudp" if protocol == "udp" else "imtcp"
+    return "\n".join([
+        "# Written by Sysible Controller - Settings > Syslog server > Prepare.",
+        "# Edits here are replaced the next time that button is pressed.",
+        "",
+        f'module(load="{mod}")',
+        f'input(type="{mod}" port="{port}" ruleset="sysible_remote")',
+        "",
+        '# One file per sending host, per program. secpath-replace sanitises both:',
+        '# they come off the wire and are not to be trusted with a path.',
+        'template(name="sysibleRemoteFile" type="string"',
+        f'         string="{_COLLECTOR_DIR}/%HOSTNAME:::secpath-replace%'
+        '/%PROGRAMNAME:::secpath-replace%.log")',
+        "",
+        'ruleset(name="sysible_remote") {',
+        '  action(type="omfile" dynaFile="sysibleRemoteFile" createDirs="on"',
+        '         dirCreateMode="0750" fileCreateMode="0640")',
+        '  # Received messages belong in the files above and NOT also in this',
+        "  # host's own syslog, which is what makes a collector unreadable.",
+        "  stop",
+        "}",
+        "",
+    ])
+
+
+def _collector_rotate() -> str:
+    """Rotation for what it collects.
+
+    A log server with no rotation is a disk that fills, and this fleet has
+    already had a host stop at 100% with the console unable to say why. Eight
+    weekly generations, compressed: enough to look back over an incident,
+    bounded enough that nobody has to think about it.
+    """
+    return "\n".join([
+        "# Written by Sysible Controller - Settings > Syslog server > Prepare.",
+        f"{_COLLECTOR_DIR}/*/*.log {{",
+        "    weekly",
+        "    rotate 8",
+        "    compress",
+        "    delaycompress",
+        "    missingok",
+        "    notifempty",
+        "    create 0640 root root",
+        "    sharedscripts",
+        "    postrotate",
+        "        if command -v systemctl >/dev/null 2>&1; then",
+        "            systemctl kill -s HUP rsyslog.service >/dev/null 2>&1 || true",
+        "        fi",
+        "    endscript",
+        "}",
+        "",
+    ])
+
+
+def cmd_prepare_log_server(protocol: str = "udp", port: int = 514) -> str:
+    """Turn one host into a syslog collector, or say why it could not be.
+
+    IDEMPOTENT. rsyslog that is already installed is left where it is; the
+    configuration is rewritten every time, because the button's whole promise
+    is that afterwards the host is receiving on the protocol and port asked
+    for, not that it was the first time somebody pressed it.
+
+    IT PUTS THE CONFIGURATION BACK IF IT IS BAD. `rsyslogd -N1` is run against
+    the written file before anything is restarted, and a config that does not
+    validate is REMOVED and the exit is a failure. The alternative is a host
+    whose logging daemon will not start, reached through a console whose next
+    move would have been to look at its logs.
+
+    IT DOES NOT CLAIM TO HAVE OPENED A PORT IT CANNOT SEE. The firewall step
+    acts only on a ufw or firewalld that is actually running, and the last
+    thing the script does is look for a listening socket and say plainly
+    whether it found one -- including "could not check" on a host with neither
+    ss nor netstat, which is not the same as "not listening".
+    """
+    protocol = str(protocol or "").strip().lower()
+    if protocol == "tls":
+        raise ValueError(
+            "Preparing a TLS collector is not something this does: rsyslog "
+            "needs a server certificate and private key on that host and the "
+            "gnutls driver installed, and putting a key there is not a "
+            "decision to make behind one button. Prepare the host for TCP, "
+            "then add TLS to its rsyslog by hand and point the forwarder at it.")
+    if protocol not in LOG_SERVER_PROTOCOLS:
+        raise ValueError(
+            "A log server can be prepared for udp or tcp, not %r." % protocol)
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise ValueError("The port has to be a number, not %r." % (port,))
+    if not 1 <= port <= 65535:
+        raise ValueError("Port %d is not a port number." % port)
+
+    conf = _collector_conf(protocol, port)
+    rotate = _collector_rotate()
+    # Neither file is operator-supplied -- both are built here out of a
+    # validated protocol and a validated port -- so no terminator in them can
+    # be anything but the text above.
+    eof_c, eof_r = "SYSIBLE_RSYSLOG_EOF", "SYSIBLE_ROTATE_EOF"
+
+    lines = [
+        "set -e",
+        f'PORT={port}',
+        f'PROTO={protocol}',
+        _pkgmgr_detect_fragment() + ";",
+        # Same shape as the Salt install: keep what the manager said, show it
+        # only if the host ends up without the package.
+        'PKG_LOG=/tmp/sysible-logserver.$$.log',
+        ': >"$PKG_LOG"',
+        'if ! command -v rsyslogd >/dev/null 2>&1 '
+        '&& ! [ -x /usr/sbin/rsyslogd ]; then '
+        'echo "Installing rsyslog with $PKGMGR" >&2; fi',
+    ]
+    for mgr in ("apt-get", "dnf", "yum", "zypper", "pacman"):
+        lines.append(
+            f'if [ "$PKGMGR" = "{mgr}" ] '
+            f'&& ! command -v rsyslogd >/dev/null 2>&1 '
+            f'&& ! [ -x /usr/sbin/rsyslogd ]; then '
+            f'{_pkg_refresh(mgr)} {_pkg_install_one(mgr, "rsyslog")} || true; fi')
+    lines += [
+        # rsyslogd lives in sbin, which is not always on a non-login PATH even
+        # for root. Find it once and use that everywhere below.
+        'if command -v rsyslogd >/dev/null 2>&1; then RSYSLOGD=rsyslogd; '
+        'elif [ -x /usr/sbin/rsyslogd ]; then RSYSLOGD=/usr/sbin/rsyslogd; '
+        'elif [ -x /sbin/rsyslogd ]; then RSYSLOGD=/sbin/rsyslogd; '
+        'else RSYSLOGD=""; fi',
+        'if [ -z "$RSYSLOGD" ]; then '
+        'echo "$PKGMGR ran and rsyslogd is still not on this host. What it '
+        'said is below." >&2; '
+        'echo "--- $PKGMGR output ---" >&2; '
+        'while IFS= read -r __l; do echo "$__l" >&2; done <"$PKG_LOG"; '
+        ': >"$PKG_LOG"; exit 1; fi',
+        ': >"$PKG_LOG"',
+
+        f'mkdir -p {_COLLECTOR_DIR}',
+        f'chmod 0750 {_COLLECTOR_DIR}',
+
+        # KEEP WHAT WAS THERE until the new file has been checked.
+        f'if [ -f {_COLLECTOR_CONF} ]; then '
+        f'cp {_COLLECTOR_CONF} {_COLLECTOR_CONF}.prev 2>/dev/null || true; fi',
+        f"cat >{_COLLECTOR_CONF} <<'{eof_c}'\n{conf}{eof_c}",
+        f'chmod 0644 {_COLLECTOR_CONF}',
+
+        # THE CHECK, before anything is restarted.
+        'if ! "$RSYSLOGD" -N1 >/tmp/sysible-logserver-check.$$ 2>&1; then '
+        'echo "rsyslog rejected the configuration this would have installed, '
+        'so nothing was changed:" >&2; '
+        'while IFS= read -r __l; do echo "$__l" >&2; done '
+        '</tmp/sysible-logserver-check.$$; '
+        f'if [ -f {_COLLECTOR_CONF}.prev ]; then '
+        f'mv {_COLLECTOR_CONF}.prev {_COLLECTOR_CONF}; '
+        f'else rm -f {_COLLECTOR_CONF}; fi; '
+        'rm -f /tmp/sysible-logserver-check.$$; exit 1; fi',
+        'rm -f /tmp/sysible-logserver-check.$$',
+        f'rm -f {_COLLECTOR_CONF}.prev',
+
+        f'if [ -d /etc/logrotate.d ]; then '
+        f"cat >{_COLLECTOR_ROTATE} <<'{eof_r}'\n{rotate}{eof_r}\n"
+        f'chmod 0644 {_COLLECTOR_ROTATE}; '
+        f'else echo "No /etc/logrotate.d on this host, so nothing rotates '
+        f'{_COLLECTOR_DIR} - set that up before it fills the disk." >&2; fi',
+
+        'if command -v systemctl >/dev/null 2>&1; then '
+        'systemctl enable rsyslog >/dev/null 2>&1 || true; '
+        'systemctl restart rsyslog || { '
+        'echo "rsyslog would not restart:" >&2; '
+        'systemctl status rsyslog --no-pager 2>&1 | '
+        'while IFS= read -r __l; do echo "$__l" >&2; done; exit 1; }; '
+        'elif command -v service >/dev/null 2>&1; then '
+        'service rsyslog restart || { echo "rsyslog would not restart." >&2; '
+        'exit 1; }; '
+        'else echo "No systemctl and no service command, so rsyslog was not '
+        'restarted - the configuration is in place and will apply when it '
+        'next starts." >&2; fi',
+
+        # THE FIREWALL, only where one is actually running.
+        'FW="no ufw or firewalld is running here"',
+        'if command -v ufw >/dev/null 2>&1; then '
+        'UFW=$(ufw status 2>/dev/null || true); '
+        'case "$UFW" in *"Status: active"*) '
+        'ufw allow "$PORT/$PROTO" >/dev/null 2>&1 '
+        '&& FW="ufw now allows $PORT/$PROTO" '
+        '|| FW="ufw is active and refused the rule for $PORT/$PROTO";; '
+        'esac; fi',
+        'case "$FW" in "no ufw"*) '
+        'if command -v firewall-cmd >/dev/null 2>&1 '
+        '&& firewall-cmd --state >/dev/null 2>&1; then '
+        'if firewall-cmd --permanent --add-port="$PORT/$PROTO" >/dev/null 2>&1 '
+        '&& firewall-cmd --reload >/dev/null 2>&1; then '
+        'FW="firewalld now allows $PORT/$PROTO"; '
+        'else FW="firewalld is running and refused the rule for $PORT/$PROTO"; '
+        'fi; fi;; esac',
+
+        # WHAT IS ACTUALLY LISTENING. Three outcomes, and "could not check" is
+        # one of them: a host with neither ss nor netstat has not told us the
+        # port is closed, and saying it did would be a lie in the one direction
+        # that matters.
+        'LISTEN=""; SAW=""',
+        'if command -v ss >/dev/null 2>&1; then '
+        'if [ "$PROTO" = udp ]; then LISTEN=$(ss -lnu 2>/dev/null || true); '
+        'else LISTEN=$(ss -lnt 2>/dev/null || true); fi; SAW=ss; '
+        'elif command -v netstat >/dev/null 2>&1; then '
+        'if [ "$PROTO" = udp ]; then LISTEN=$(netstat -lnu 2>/dev/null || true); '
+        'else LISTEN=$(netstat -lnt 2>/dev/null || true); fi; SAW=netstat; fi',
+        'if [ -z "$SAW" ]; then '
+        'BOUND="neither ss nor netstat is on this host, so whether it is '
+        'listening could not be checked"; '
+        'else case "$LISTEN" in *":$PORT "*|*":$PORT") '
+        'BOUND="$SAW sees it listening on $PORT/$PROTO";; '
+        '*) BOUND="$SAW does NOT see anything listening on $PORT/$PROTO";; '
+        'esac; fi',
+
+        'echo "rsyslog is configured to receive $PROTO on port $PORT."',
+        f'echo "Received logs are filed under {_COLLECTOR_DIR}/<host>/<program>.log."',
+        'echo "Firewall: $FW."',
+        'echo "Socket: $BOUND."',
+        # The exit code is the answer. A host where nothing is listening has
+        # not been prepared, whatever the rest of this printed.
+        'case "$BOUND" in *"does NOT see"*) exit 1;; esac',
     ]
     return "\n".join(lines)

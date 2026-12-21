@@ -247,6 +247,12 @@ export const api = {
   logForwarding: () => req("/api/log-forwarding"),
   setLogForwarding: (body) => req("/api/log-forwarding", { method: "POST", body }),
   testLogForwarding: (body) => req("/api/log-forwarding/test", { method: "POST", body }),
+  // Turning one of the fleet's own hosts INTO the collector. The long
+  // timeout matches the server's 900s budget: this installs a package on
+  // the far end, and a cold metadata cache is not quick.
+  prepareLogServer: (body) =>
+    req("/api/log-forwarding/prepare-server",
+        { method: "POST", body, timeout: 900000 }),
   // Settings
   admins: () => req("/api/admins"),
   // Service accounts — named, revocable API identities. createServiceAccount

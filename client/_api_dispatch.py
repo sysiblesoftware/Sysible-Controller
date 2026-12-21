@@ -317,8 +317,8 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
         if not become_password:
             msg = (
                 f"'{entry.get('label', 'this host')}' is set to require a sudo password, "
-                "but you haven't stored yours yet. Click “Sudo Password” in the "
-                "dashboard header to set it, then try again."
+                "but you haven't stored yours yet. Use the “Sudo Password” button at the "
+                "foot of the left sidebar, under your name, then try again."
             )
             return {"sync": True, "stdout": "", "stderr": msg, "code": None, "error": msg}
 

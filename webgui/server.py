@@ -3557,24 +3557,104 @@ def host_baseline_install_salt(host_id: str, request: Request,
         entry = entries.get(host_id)
         if not entry:
             raise HTTPException(status_code=404, detail=f"No host {host_id!r}.")
-        from client import api as client_api
+        return _install_salt_on(entry, user, _session_token(request))
+
+    return _wrap(lambda: _as_admin(request, _go))
+
+
+def _install_salt_on(entry, user, token) -> dict:
+    """Put Salt on ONE host. {"ok", "detail"}; never raises.
+
+    One function so the single-host button and the fleet-wide prepare run
+    exactly the same install — two copies would eventually be two behaviours,
+    and the one that is used less would be the one that rots.
+    """
+    from client import api as client_api
+    become = _baseline_become(entry, user)
+    blocker = _baseline_sudo_blocker(entry, user, become)
+    if blocker:
+        # Installing a package needs root. Refusing here, by name, beats
+        # dispatching something sudo will bounce and calling the result
+        # "the install produced no output".
+        return {"ok": False, "detail": blocker}
+    try:
         # Installing a package needs root and can take a while on a cold
         # metadata cache, so this gets a longer run budget than a state apply.
-        become = _baseline_become(entry, user)
-        blocker = _baseline_sudo_blocker(entry, user, become)
-        if blocker:
-            # Installing a package needs root. Refusing here, by name, beats
-            # dispatching something that sudo will bounce and calling the result
-            # "the install produced no output".
-            return {"ok": False, "detail": blocker}
         r = _dispatch_one(entry, client_api.cmd_install_salt(), "command", become,
-                          _session_token(request), "Baseline: install Salt",
+                          token, "Baseline: install Salt",
                           needs_sudo=True, want_root=True, exec_timeout=900,
                           poll_timeout=900)
-        out = ((r.get("stdout") or "") + (r.get("stderr") or "")).strip()
-        ok = (r.get("code") == 0)
-        return {"ok": ok, "detail": out[-2000:] or
-                ("Salt installed." if ok else "The install produced no output.")}
+    except Exception as e:                  # noqa: BLE001 - one host must not sink the batch
+        return {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+    out = ((r.get("stdout") or "") + (r.get("stderr") or "")).strip()
+    ok = (r.get("code") == 0)
+    if not ok and r.get("error"):
+        # The reason, not "no output" — the same fault this whole path had.
+        out = (out + "\n" if out else "") + r["error"]
+    return {"ok": ok, "detail": out[-2000:] or
+            ("Salt installed." if ok else "The install produced no output.")}
+
+
+class BaselinePrepareRequest(BaseModel):
+    """Which hosts to prepare. Empty means every host the Controller knows."""
+    hosts: list[str] = []
+
+
+@app.post("/api/baseline/prepare")
+def baseline_prepare(body: BaselinePrepareRequest, request: Request,
+                     user: str = Depends(require_operator)):
+    """Prepare hosts for Baseline: put Salt on each one.
+
+    Asked for as "Why are these hosts not prepared for baseline" and "There
+    should be an Enrollment button in baseline to get the hosts prepared", after
+    a state read "9 could not run" on nine hosts for one reason: Salt was on
+    none of them. Baseline evaluates every declared state with `salt-call
+    --local` ON THE HOST, so Salt is a hard prerequisite of every host it
+    manages — and the only cure in the product was a per-host button that
+    appeared AFTER a run had already failed on that host. Nine failures and nine
+    clicks to fix what is one decision.
+
+    BASELINE NAMES HOSTS, NOT A COMMAND, exactly as the single-host route does:
+    the command is built here from this Controller's own package-manager
+    cascade. Accepting a shell string from another service would make that
+    service a second root on every host in the fleet.
+
+    Per-host results, always — a count of successes cannot say WHICH host still
+    has no Salt, and that is the only thing worth knowing afterwards.
+    """
+    def _go():
+        entries = {e["id"]: e for e in dispatch.list_merged_hosts(agent_only=False)}
+        want = [h for h in (body.hosts or []) if h]
+        unknown = [h for h in want if h not in entries]
+        targets = ([entries[h] for h in want if h in entries] if want
+                   else list(entries.values()))
+        if not targets:
+            raise HTTPException(
+                status_code=404,
+                detail=("None of those hosts are enrolled." if want
+                        else "The Controller has no hosts enrolled."))
+        token = _session_token(request)
+        # In parallel, bounded: a cold package cache is minutes per host, and
+        # nine of those in series is a browser request nobody will wait out.
+        import concurrent.futures as _fut
+        results = {}
+        with _fut.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            futures = {pool.submit(_install_salt_on, e, user, token): e for e in targets}
+            for fut in _fut.as_completed(futures):
+                e = futures[fut]
+                try:
+                    results[e["id"]] = fut.result()
+                except Exception as ex:     # noqa: BLE001
+                    results[e["id"]] = {"ok": False,
+                                        "detail": f"{type(ex).__name__}: {ex}"}
+        rows = [{"host_id": e["id"], "host": e.get("label") or e["id"],
+                 **results.get(e["id"], {"ok": False, "detail": "no result"})}
+                for e in targets]
+        rows += [{"host_id": h, "host": h, "ok": False,
+                  "detail": "the Controller does not know this host"} for h in unknown]
+        done = sum(1 for r in rows if r["ok"])
+        return {"results": sorted(rows, key=lambda r: (r["ok"], r["host"])),
+                "prepared": done, "failed": len(rows) - done, "total": len(rows)}
 
     return _wrap(lambda: _as_admin(request, _go))
 
@@ -3603,18 +3683,23 @@ def _baseline_become(entry, actor):
 def _baseline_sudo_blocker(entry, actor, become):
     """Why this host cannot be applied to at all, or "".
 
-    Said HERE, in words that fit the console the operator is actually looking at.
-    run_on_entry's own refusal tells them to click a button in the Controller's
-    dashboard header, which is sound advice in the Controller and baffling in
-    Baseline, where this run was started.
+    Said HERE, in words that fit the console the operator is actually looking at:
+    run_on_entry's own refusal is written for somebody already in the Controller,
+    and this run was started from Baseline.
+
+    THE LOCATION IS PART OF THE MESSAGE AND IT HAS TO BE RIGHT. The control is
+    at the FOOT OF THE LEFT SIDEBAR, under the signed-in user — not in a header
+    and not under Administration. Both of this repo's messages said "header",
+    which sends somebody to look at the one place it is not.
     """
     if become or not entry.get("requires_sudo_password"):
         return ""
     return (f"{entry.get('label') or 'this host'} is set to require a sudo "
             f"password, and none is stored for "
             f"{actor or 'the account that started this'} on the Sysible "
-            f"Controller. Store it there — the \u201cSudo Password\u201d button in the "
-            f"Controller's header — and apply again.")
+            f"Controller. Open the Controller and use the \u201cSudo Password\u201d "
+            f"button at the foot of the left sidebar, under your name, then apply "
+            f"again.")
 
 
 def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Request):

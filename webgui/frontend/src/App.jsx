@@ -9,6 +9,7 @@ import Toasts from "./components/Toasts.jsx";
 import Dashboard from "./views/Dashboard.jsx";
 import ToolRunner from "./views/ToolRunner.jsx";
 import LiveActivity from "./views/LiveActivity.jsx";
+import Reports from "./views/Reports.jsx";
 import Settings from "./views/Settings.jsx";
 import HostEnrollment from "./views/HostEnrollment.jsx";
 import Migrate from "./views/Migrate.jsx";
@@ -66,6 +67,9 @@ const NAV = [
   { key: "schedules", label: "Schedules", icon: "clock", su: false },
   { key: "alerts", label: "Alerts", icon: "bell", su: false },
   { key: "live", label: "Activity & Logs", icon: "activity", su: true, aud: true, group: "Oversee" },
+  // Auditor-visible: oversight is exactly what the role is for, and the report
+  // is a read of records they may already read one screen along.
+  { key: "reports", label: "Reports", icon: "report", su: true, aud: true },
   { key: "settings", label: "Settings", icon: "cog", su: true },
   // Reference — open the bundled, self-contained manual as a webpage in a new
   // tab (not a view switch, not a download); available to every role.
@@ -103,6 +107,7 @@ const ICONS = {
   bell: <><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6 2 6H4s2-1 2-6"/><path d="M10 20a2 2 0 0 0 4 0"/></>,
   search: <><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></>,
   book: <><path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H19v15H6a2 2 0 0 0-2 2z"/><path d="M4 19.5A1.5 1.5 0 0 0 5.5 21H19"/></>,
+  report: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 17v-4M12 17v-6M15 17v-2"/></>,
 };
 
 function NavIcon({ name }) {
@@ -594,6 +599,7 @@ export default function App() {
           {!isAuditor && view === "sysadmin" && <ToolRunner openTool={target?.tool} openTab={target?.tab}
             openPrefill={target?.prefill} onConsumed={() => setTarget(null)} resetKey={navTick} />}
           {(isSuper || isAuditor) && view === "live" && <LiveActivity role={role} />}
+          {(isSuper || isAuditor) && view === "reports" && <Reports />}
         </div>
       </main>
 

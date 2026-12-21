@@ -252,3 +252,67 @@ def test_the_cascade_is_in_the_documented_order():
     order = [m for m in ("dnf", "yum", "zypper", "apt-get", "pacman")]
     seen = [m for m in sorted(order, key=lambda m: c.index(f"command -v {m} "))]
     assert seen == order, seen
+
+
+# ---------------------------------------------------------------------------
+# what the package manager said
+# ---------------------------------------------------------------------------
+def test_the_package_managers_own_words_come_back(tmp_path):
+    """A FAILED install must say WHY, in the manager's words.
+
+    Every attempt used to end in `>/dev/null 2>&1`, so the one thing that
+    distinguishes "no network" from "no such package" from "expired repo key"
+    was discarded at the moment it was produced. All the script could then say
+    was "the package manager ran, but salt-call is still not on PATH" — true of
+    every one of those causes and useless against any of them.
+
+    That is what nine hosts reported, and the operator had nowhere to go next.
+    """
+    d, _log = _host(tmp_path, "dnf")          # installs nothing
+    _bin(d, "dnf", 'echo "Error: Unable to find a match: salt" >&2\nexit 1')
+    r = _run(d)
+    assert r.returncode == 1
+    assert "Unable to find a match: salt" in r.stderr, r.stderr
+    assert "--- dnf output ---" in r.stderr, r.stderr
+
+
+def test_a_silent_package_manager_still_shows_what_was_attempted(tmp_path):
+    """The other half. A manager that prints nothing is usually one that could
+    not start at all — so the attempts themselves are logged, and "it ran these
+    and said not one word" is a legible answer where a blank pane is not.
+
+    (An earlier draft had a separate "produced no output at all" branch for an
+    empty log. It could never fire: the command line is written to the log
+    before the command runs, so the log is never empty. Dead code found by this
+    test, and removed rather than worked around.)"""
+    d, _log = _host(tmp_path, "dnf")
+    _bin(d, "dnf", "exit 1")
+    r = _run(d)
+    assert r.returncode == 1
+    assert "--- dnf output ---" in r.stderr, r.stderr
+    assert "$ dnf install -y salt" in r.stderr, r.stderr
+
+
+def test_a_successful_install_does_not_dump_the_log(tmp_path):
+    """apt's progress chatter is not something anybody needs on the way past."""
+    d, _log = _host(tmp_path, "apt-get", provides=("salt-common",))
+    r = _run(d)
+    assert r.returncode == 0, r.stderr
+    assert "--- apt-get output ---" not in r.stderr, r.stderr
+
+
+def test_the_script_needs_no_binary_beyond_the_package_manager(tmp_path):
+    """THE RULE THE HARNESS ABOVE ENFORCES, said out loud.
+
+    Every test in this file runs the script under a PATH holding nothing but
+    the fake package manager, so the script may use shell builtins, the
+    manager, and `command -v` — and nothing else. Keeping the install log cost
+    nine of these tests the first time, because it reached for mktemp, rm and
+    tail; a host missing any of those would have failed with "rm: not found"
+    instead of installing Salt.
+    """
+    script = cmd_install_salt()
+    for binary in ("mktemp", "tail ", "cat ", "rm -f", "head ", "sed ", "awk "):
+        assert binary not in script, (
+            f"the script shells out to {binary.strip()!r}, which the hosts this "
+            f"runs on are not guaranteed to have")

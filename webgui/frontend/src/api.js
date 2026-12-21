@@ -219,16 +219,39 @@ export const api = {
   fleetPosture: (refresh = false) => req(`/api/fleet-posture${refresh ? "?refresh=1" : ""}`,
     { timeout: SWEEP_TIMEOUT_MS }),
   hostPosture: (hostId) => req(`/api/host-posture/${encodeURIComponent(hostId)}`),
+  // One host's CPU/memory/load/disk history for the charts on its page.
+  // `window` is seconds back; 0/omitted means the whole retained window. Reads
+  // stored heartbeat samples, so it never touches the host — no sweep timeout.
+  hostMetrics: (hostId, window = 0) => req(
+    `/api/host-metrics/${encodeURIComponent(hostId)}${window ? `?window=${encodeURIComponent(window)}` : ""}`),
   pathCritical: (paths) => req("/api/path-critical", { method: "POST", body: { paths } }),
   runTool: (action, targets, params) =>
     req(`/api/tool/${encodeURIComponent(action)}`, {
       method: "POST",
       body: { targets, params },
     }),
-  // Live Activity & Logs
-  activity: (limit = 200, sinceId = 0) =>
-    req(`/api/activity?limit=${limit}&since_id=${sinceId}`),
+  // Live Activity & Logs. `source` narrows to one class of caller and is applied
+  // by the CONTROLLER, in SQL, before the limit — narrowing in the browser meant
+  // asking for the newest 200 rows of everything and keeping whichever few were
+  // people, so the feed looked like it only held today. `beforeId` pages back.
+  activity: (limit = 200, sinceId = 0, source = "", beforeId = 0) =>
+    req(`/api/activity?limit=${limit}&since_id=${sinceId}`
+        + (source ? `&source=${encodeURIComponent(source)}` : "")
+        + (beforeId ? `&before_id=${beforeId}` : "")),
+  // Per-source counts over the whole retained log, for the filter chips.
+  activitySummary: () => req("/api/activity/summary"),
+  // Reports — one period (day | month | year) over hosts, patching, scheduled
+  // events and activity. `tz` is the operator's own zone, so the period's
+  // boundaries are their midnight and not the container's.
+  report: (period = "day", date = "", tz = "") =>
+    req(`/api/reports?period=${encodeURIComponent(period)}`
+        + (date ? `&date=${encodeURIComponent(date)}` : "")
+        + (tz ? `&tz=${encodeURIComponent(tz)}` : "")),
   controllerLog: (lines = 400) => req(`/api/controller-log?lines=${lines}`),
+  // Syslog offload — where the activity log is sent, and whether it is arriving.
+  logForwarding: () => req("/api/log-forwarding"),
+  setLogForwarding: (body) => req("/api/log-forwarding", { method: "POST", body }),
+  testLogForwarding: (body) => req("/api/log-forwarding/test", { method: "POST", body }),
   // Settings
   admins: () => req("/api/admins"),
   // Service accounts — named, revocable API identities. createServiceAccount
@@ -274,6 +297,12 @@ export const api = {
   localIps: () => req("/api/local-ips"),
   tlsInfo: () => req("/api/tls-info"),
   trustCertUrl: () => apiUrl("/api/trust-certificate"),
+  // Pushing the anchor to the fleet. A long timeout on purpose: this is one
+  // dispatch per host, run in parallel at the far end, and the slowest host
+  // decides when it is done.
+  distributeTrustCert: (hosts = []) =>
+    req("/api/trust-certificate/distribute",
+        { method: "POST", body: { hosts }, timeout: 300000 }),
   regenerateSelfSignedCert: () => req("/api/tls-regenerate-self-signed", { method: "POST" }),
   repairAgentTrust: (body) => req("/api/repair-agent-trust", { method: "POST", body }),
   installCertificate: (certFile, keyFile, chainFile) => {

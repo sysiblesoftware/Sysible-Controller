@@ -25,6 +25,13 @@ from backend.db import (
     update_agent_heartbeat,
     upsert_host_health,
     get_all_host_health,
+    insert_metric_sample,
+    get_metric_series,
+    compact_metric_samples,
+    METRIC_FIELDS,
+    metrics_window_seconds,
+    metrics_fine_seconds,
+    metrics_bucket_seconds,
     list_agents,
     delete_agent,
     agent_secret_matches,
@@ -106,6 +113,7 @@ from backend.models.environment_models import (
 )
 from backend.models.portal_models import (
     SetControllerConfigRequest,
+    SetLogForwardingRequest,
     SetLicenseKeyRequest,
     SetPortalCredentialsRequest,
     RemovePortalCredentialsRequest,
@@ -176,6 +184,69 @@ class _RedactAgentSecretFilter(_logging.Filter):
 
 
 _logging.getLogger("uvicorn.access").addFilter(_RedactAgentSecretFilter())
+
+
+# ---- the Controller's own recent log --------------------------------------
+#
+# /controller-log shelled out to `journalctl -u sysible-backend` and answered
+# "(journalctl not available on this host)" when that failed. On the
+# CONTAINERISED platform -- which is how SLOP ships -- that is every time: the
+# image is python:3.12-slim, there is no systemd in it and no journal to read.
+# So the one view an operator opens to find out what the Controller is doing
+# replied with a sentence about a tool that was never going to be there, and
+# the docstring asserted "the backend runs under systemd" as though it settled
+# the matter.
+#
+# The Controller keeps its own tail instead. A bounded ring in memory, filled
+# by a logging handler: it costs nothing, and it reads the same under systemd,
+# under compose, and when somebody runs the app by hand.
+import collections as _collections
+
+_LOG_RING_MAX = max(100, int(os.getenv("SYSIBLE_LOG_RING", "2000")))
+_log_ring = _collections.deque(maxlen=_LOG_RING_MAX)
+
+
+class _RingHandler(_logging.Handler):
+    """Keeps the last _LOG_RING_MAX formatted records, and never raises: a
+    logging handler that throws takes out the thing it was there to watch."""
+
+    def emit(self, record):
+        try:
+            _log_ring.append(self.format(record))
+        except Exception:
+            pass
+
+
+def _install_log_ring() -> None:
+    h = _RingHandler()
+    h.setFormatter(_logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s", "%Y-%m-%dT%H:%M:%S"))
+    # THE SAME REDACTION the access log gets. A ring quietly keeping the
+    # secrets the log is careful not to print would be worse than no ring.
+    h.addFilter(_RedactAgentSecretFilter())
+    for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        lg = _logging.getLogger(name)
+        if not any(isinstance(x, _RingHandler) for x in lg.handlers):
+            lg.addHandler(h)
+
+
+_install_log_ring()
+
+
+def _journal_tail(unit: str, lines: int) -> str:
+    """The last `lines` of a systemd unit's journal, or "" when there is no
+    journal to read. Returns the empty string rather than an explanation: the
+    caller decides what to do about it, and "journalctl is missing" is not log
+    output and must never be shown as though it were."""
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["journalctl", "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
 
 
 def _max_request_bytes() -> int:
@@ -1314,9 +1385,10 @@ def heartbeat(req: HeartbeatRequest):
         def _num(key, cast):
             v = req.metrics.get(key)
             return None if v is None else cast(v)
+        _mts = time.time()
         try:
             upsert_host_health(
-                req.host_id, time.time(),
+                req.host_id, _mts,
                 _num("disk", int), _num("mem", int), _num("load1", float),
                 _num("cores", int), _num("failed", int), _num("oom", int),
                 _num("uptime", int),
@@ -1329,6 +1401,21 @@ def heartbeat(req: HeartbeatRequest):
             )
         except Exception:
             pass
+
+        # The same reading, appended as history so the host page can draw it
+        # over time. host_health above is ONE row per host, overwritten on every
+        # heartbeat, which can only ever answer "right now"; this is the series
+        # behind the CPU / memory / load / disk charts. Separate try: a failure
+        # to append a sample must not cost the fleet-health row (or the reverse),
+        # and neither may fail the heartbeat.
+        try:
+            insert_metric_sample(req.host_id, _mts, req.metrics)
+        except Exception:
+            pass
+        # Keep the series bounded. Gated on elapsed time, not on every heartbeat:
+        # at fleet scale this path runs once per host per interval, and the
+        # compaction is a whole-table pass. See _maybe_compact_metrics.
+        _maybe_compact_metrics(_mts)
 
     # Catch up already-enrolled agents that predate SSH auto-enrollment.
     # Heartbeats are frequent, so gate on the cheap state read first:
@@ -1432,6 +1519,14 @@ def _task_reclaim_loop():
 if _background_loops_enabled():
     threading.Thread(target=_task_reclaim_loop, name="sysible-task-reclaim",
                      daemon=True).start()
+
+
+# The syslog offload. Its own module decides whether it has anything to do: with
+# no collector configured the thread costs one wait per poll interval, and
+# starting it unconditionally means enabling the feature does not need a restart.
+if _background_loops_enabled():
+    from backend import log_forward as _log_forward
+    _log_forward.start()
 
 
 def _sweep_become(now=None):
@@ -1629,12 +1724,21 @@ def queue_agent_task(host_id: str, body: TaskCreateRequest, request: Request):
     # reads (sync_users, ssh_* — the background probes) stay out of the feed as
     # before via _NON_LOGGED_KINDS.
     if body.kind not in _NON_LOGGED_KINDS:
-        actor = run_as or "api-key"
+        # An unattended scheduled run has no operator token by design — it fires at
+        # 02:00 with nobody logged in — so it used to land here as a nameless
+        # 'api-key' row, indistinguishable from any other key-only call, and the
+        # console's "what did people do" view hid it. It is now attributed to
+        # 'schedule', but ONLY for the loopback caller: the co-located BFF is what
+        # runs the scheduler, and a key-holder off the network must not be able to
+        # dress its own dispatch up as one of the controller's own schedules.
+        scheduled = bool(getattr(body, "scheduled", False)) and _internal_caller(request)
+        actor = run_as or ("schedule" if scheduled else "api-key")
         should_log = body.log if run_as else True
         if should_log:
             desc = body.description or _describe_command(body.command)
             log_activity(actor, get_agent_hostname(host_id), desc, body.command,
-                         source=_classify_activity(body.command, desc, bool(run_as)))
+                         source=_classify_activity(body.command, desc, bool(run_as),
+                                                   scheduled=scheduled))
 
     return {
         "task_id": task_id,
@@ -1650,16 +1754,25 @@ def post_activity_route(body: ActivityLogRequest, request: Request):
     caller's admin token; read-only auditors are refused."""
     token = request.headers.get("X-Sysible-Admin-Token")
     admin = resolve_admin_token(token) if token else None
-    if not admin:
+    # The scheduler writes ONE summary row per run ("Nightly patching · 9/10
+    # hosts succeeded · 1 offline") and has no operator token to present: it
+    # fires at 02:00 with nobody logged in. Accepted only from the loopback
+    # caller — the co-located BFF that runs it — and recorded as 'schedule',
+    # never as a person. A key-holder off the network gets the 401 below.
+    scheduled = bool(getattr(body, "scheduled", False))
+    if not admin and not (scheduled and _internal_caller(request)):
         raise HTTPException(status_code=401, detail="A login token is required for this action.")
-    if admin.get("role") == "auditor":
+    if admin and admin.get("role") == "auditor":
         raise HTTPException(status_code=403, detail="Auditor accounts are read-only.")
     # Bound the free-text fields — this is a one-line summary, not a payload.
     desc = (body.description or "").strip()[:200]
     if not desc:
         raise HTTPException(status_code=400, detail="description required")
-    # An admin token resolved, so this is unambiguously a person.
-    log_activity(admin["username"], (body.host or "")[:200], desc, "", source="user")
+    if admin:
+        # An admin token resolved, so this is unambiguously a person.
+        log_activity(admin["username"], (body.host or "")[:200], desc, "", source="user")
+    else:
+        log_activity("schedule", (body.host or "")[:200], desc, "", source="schedule")
     return {"ok": True}
 
 
@@ -2091,16 +2204,38 @@ def _describe_command(command: str) -> str:
     return "ran %s" % shape
 
 
-def _classify_activity(command: str, description: str, has_identity: bool) -> str:
-    """Where an activity row came from: 'automation' for the controller's own
-    read-only sweeps, 'user' when an operator identity was attributed, else
-    'api'. Derived server-side — a caller does not get to label its own rows."""
+def _internal_caller(request: Request) -> bool:
+    """Whether this request came from a genuine controller-internal principal —
+    the co-located BFF on loopback — rather than an API-key holder off the
+    network. Delegates to remote_routes._internal_exec_allowed so there is
+    exactly ONE answer to that question in the controller; imported inside the
+    function to keep the module import order unchanged."""
+    try:
+        from backend.remote_routes import _internal_exec_allowed
+    except Exception:            # pragma: no cover - remote routes always load
+        return False
+    return _internal_exec_allowed(request)
+
+
+def _classify_activity(command: str, description: str, has_identity: bool,
+                       scheduled: bool = False) -> str:
+    """Where an activity row came from: 'schedule' for an unattended run the
+    controller's own scheduler started, 'automation' for its read-only sweeps,
+    'user' when an operator identity was attributed, else 'api'.
+
+    Derived server-side — a caller does not get to label its own rows. `scheduled`
+    is the one input that comes from the request, and only the loopback caller
+    (the co-located BFF, which is what runs the scheduler) is allowed to set it:
+    see the internal check at each dispatch route. An operator identity still
+    wins, because a schedule run by hand from the console IS that person acting."""
     c = (command or "")
     d = (description or "").strip().lower()
     for fragment, text, src in _COMMAND_SIGNATURES:
         if src == "automation" and (fragment in c or d == text):
             return "automation"
-    return "user" if has_identity else "api"
+    if has_identity:
+        return "user"
+    return "schedule" if scheduled else "api"
 
 
 @app.get("/agents/{host_id}/tasks")
@@ -2600,20 +2735,179 @@ def get_edition():
     return edition_info()
 
 
+def _checked_source(source: str):
+    """The `source` query parameter, validated, or None for "no filter".
+
+    A name that is not a class of caller is REFUSED (400) rather than ignored.
+    Ignoring it — the behaviour until now — answered a filtered request with the
+    unfiltered feed, which an operator reads as "this is what people did" when it
+    is in fact everything. Returning nothing instead would read as "nobody did
+    anything". Both are specific, wrong answers to a question the controller
+    could not understand; saying so is the only honest third option, and the
+    console only ever sends names from a closed set, so nothing in the UI can
+    reach this."""
+    names = [n.strip() for n in (source or "").split(",") if n.strip()]
+    if not names:
+        return None
+    from backend.db import ACTIVITY_SOURCES
+    bad = [n for n in names if n not in ACTIVITY_SOURCES]
+    if bad:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"no such activity source: {', '.join(bad)} "
+                    f"(valid: {', '.join(ACTIVITY_SOURCES)})"))
+    return ",".join(names)
+
+
 @app.get("/activity-log", dependencies=[Depends(require_api_key), Depends(require_activity_viewer)])
-def get_activity_log_route(limit: int = 200, since_id: int = 0, source: str = ""):
+def get_activity_log_route(limit: int = 200, since_id: int = 0, source: str = "",
+                           before_id: int = 0):
     """Human-readable, attributed feed of actions the controller carried out
     (who did what, where) - a fleet-wide audit view. Visible to superusers and
     the read-only 'auditor' role (see require_activity_viewer). The controller
     service log below stays superuser-only. `since_id` lets the GUI poll for
-    only new rows.
+    only new rows; `before_id` pages back through older ones.
 
     `source` narrows the feed to one class of caller — 'user' (an operator did
-    it), 'api' (a key-only call) or 'automation' (the controller's own read-only
-    sweeps). Without it the sweeps, which run against every host on every
-    dashboard load, bury everything a person actually did."""
+    it), 'api' (a key-only call), 'automation' (the controller's own read-only
+    sweeps) or 'schedule' (an unattended scheduled run). Without it the sweeps,
+    which run against every host on every dashboard load, bury everything a
+    person actually did. The narrowing happens in SQL, before the limit, so
+    asking for 200 operator actions returns 200 operator actions rather than
+    whatever survives in the newest 200 rows of everything."""
     return {"entries": get_activity_log(limit=_clamp_limit(limit), since_id=since_id,
-                                        source=(source or None))}
+                                        source=_checked_source(source), before_id=before_id)}
+
+
+@app.get("/activity-log/summary",
+         dependencies=[Depends(require_api_key), Depends(require_activity_viewer)])
+def activity_log_summary_route():
+    """How much of each class of caller the RETAINED log actually holds, and the
+    id/timestamp of its oldest and newest row. The console's filter chips show
+    these, so a count means "the log holds this many" rather than "this many of
+    whatever happened to be fetched"."""
+    from backend.db import count_activity_sources
+    return count_activity_sources()
+
+
+@app.get("/activity-log/range",
+         dependencies=[Depends(require_api_key), Depends(require_activity_viewer)])
+def activity_log_range_route(start: float, end: float, source: str = "", limit: int = 0):
+    """Every retained activity row in [start, end) as unix seconds, oldest-first —
+    the read behind the daily / monthly / yearly report. Unbounded by default: a
+    monthly report that silently stopped at 200 rows would be worse than none.
+    `limit` caps it when a caller needs a bounded response.
+
+    A range wider than SYSIBLE_REPORT_MAX_DAYS (default 400 days, enough for a
+    full year plus the slack a timezone and a leap day need) is refused rather
+    than served as a table scan of the whole log."""
+    try:
+        start_f, end_f = float(start), float(end)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="start and end must be unix timestamps")
+    if end_f <= start_f:
+        raise HTTPException(status_code=400, detail="end must be after start")
+    max_days = float(os.getenv("SYSIBLE_REPORT_MAX_DAYS", "400") or 400)
+    if (end_f - start_f) > max_days * 86400:
+        raise HTTPException(status_code=400,
+                            detail=f"range too wide — at most {int(max_days)} days")
+    from backend.db import activity_between
+    return {"entries": activity_between(start_f, end_f, source=_checked_source(source),
+                                        limit=_clamp_limit(limit, lo=0, hi=200000) if limit else 0),
+            "start": start_f, "end": end_f}
+
+
+@app.get("/log-forwarding",
+         dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def get_log_forwarding_route():
+    """Where the activity log is being offloaded to, and whether anything is
+    actually leaving.
+
+    Superuser-only, not auditor-visible: this is where the audit trail GOES, and
+    changing it is a security decision. The state fields matter as much as the
+    config — a forwarder whose only evidence is at the far end cannot be debugged
+    from here, which is how an offload stays silently broken for a month."""
+    from backend import log_forward
+    from backend.db import get_log_forwarding, newest_activity_id
+    state = get_log_forwarding()
+    cfg = log_forward.normalize(state["config"])
+    newest = newest_activity_id()
+    return {
+        "config": cfg,
+        "cursor_id": state["cursor_id"],
+        "newest_id": newest,
+        # How many retained rows have not been forwarded yet. The number an
+        # operator wants: "sent 40000" says nothing on its own.
+        "behind": max(0, newest - (state["cursor_id"] or 0)),
+        "sent": state["sent"],
+        "last_sent_at": state["last_sent_at"],
+        "last_error": state["last_error"],
+        "last_error_at": state["last_error_at"],
+        "protocols": list(log_forward.PROTOCOLS),
+        "formats": list(log_forward.FORMATS),
+        "framings": list(log_forward.FRAMINGS),
+    }
+
+
+@app.post("/log-forwarding",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def set_log_forwarding_route(body: SetLogForwardingRequest,
+                             acting: str = Depends(acting_admin_name)):
+    """Save the offload settings. A config that cannot work is refused HERE,
+    naming what is wrong, rather than being stored and then failing on a
+    background thread nobody is watching."""
+    from backend import log_forward
+    from backend.db import set_log_forwarding, newest_activity_id
+    cfg = body.model_dump()
+    start = (cfg.pop("start_at", "") or "").strip().lower()
+    try:
+        cfg = log_forward.validate(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    start_at = None
+    if start == "now":
+        start_at = newest_activity_id()
+    elif start == "all":
+        start_at = 0
+    state = set_log_forwarding(cfg, start_at=start_at)
+    log_forward.wake()      # try the new address now, not after the backoff
+    log_admin_audit("log_forwarding_changed", acting,
+                    (f"syslog offload {'enabled' if cfg['enabled'] else 'disabled'}"
+                     + (f" -> {cfg['host']}:{cfg['port']}/{cfg['protocol']}"
+                        if cfg["host"] else "")))
+    return {"ok": True, "config": cfg, "cursor_id": state["cursor_id"]}
+
+
+@app.post("/log-forwarding/test",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def test_log_forwarding_route(body: SetLogForwardingRequest,
+                              acting: str = Depends(acting_admin_name)):
+    """Send ONE message to the configured collector and report what happened,
+    without saving anything.
+
+    The reply says what a success actually proves: over UDP there is no
+    acknowledgement, so a send to a wrong address succeeds, and "Test succeeded"
+    on a dead collector is exactly the false assurance that makes an audit trail
+    look fine until somebody needs it."""
+    import socket as _socket
+    from backend import log_forward
+    cfg = body.model_dump()
+    cfg.pop("start_at", None)
+    cfg["enabled"] = True            # a test is a test even while the feature is off
+    try:
+        cfg = log_forward.validate(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    who = acting or "(unknown)"
+    row = {"id": 0, "timestamp": time.time(), "username": who, "host": "",
+           "source": "user", "entry_hash": "",
+           "description": f"Syslog offload test from the Sysible Controller ({who})",
+           "command": ""}
+    try:
+        sent = log_forward.send_batch([row], cfg, _socket.gethostname())
+    except log_forward.ForwardError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "sent": sent, "detail": log_forward.describe_delivery(cfg, sent)}
 
 
 @app.get("/activity-log/verify",
@@ -2772,26 +3066,26 @@ def health_warnings_route():
 
 @app.get("/controller-log", dependencies=[Depends(require_api_key), Depends(require_superuser)])
 def get_controller_log_route(lines: int = 400):
-    """Recent controller (sysible-backend) log lines from the journal, for
-    the Live Activity & Logs view. The backend runs under systemd, so it can
-    read its own journal."""
-    import subprocess
+    """Recent controller log lines for the Live Activity & Logs view.
+
+    TWO PLACES THIS CAN COME FROM, and which one is right depends on how the
+    Controller was started. Under systemd -- the ISO and bare-metal install --
+    the journal has it. In a container, which is how the platform ships, there
+    is no systemd and no journalctl, and this view used to answer with that
+    fact instead of with any logs. The journal is asked first so a systemd
+    install behaves exactly as it did; everywhere else the Controller's own
+    ring is the log.
+    """
     lines = max(1, min(int(lines), 5000))
-    try:
-        proc = subprocess.run(
-            ["journalctl", "-u", "sysible-backend", "-n", str(lines), "--no-pager", "-o", "short-iso"],
-            capture_output=True, text=True, timeout=10,
-        )
-        out = proc.stdout or proc.stderr
-        if proc.returncode != 0 and not proc.stdout:
-            out = (f"(could not read journal: {proc.stderr.strip() or 'journalctl failed'})\n"
-                   "If the controller wasn't started via systemd, use "
-                   "'journalctl -u sysible-backend' or 'sysible_controller logs'.")
-    except FileNotFoundError:
-        out = "(journalctl not available on this host)"
-    except subprocess.TimeoutExpired:
-        out = "(timed out reading the journal)"
-    return {"log": out}
+    out = _journal_tail("sysible-backend", lines)
+    if out.strip():
+        return {"log": out, "source": "journal"}
+    ring = list(_log_ring)[-lines:]
+    if ring:
+        return {"log": "\n".join(ring), "source": "controller"}
+    # Genuinely nothing yet -- say that, rather than naming a tool.
+    return {"log": "(the controller has not logged anything yet)",
+            "source": "controller"}
 
 
 # =========================================================
@@ -2804,6 +3098,76 @@ def get_fleet_health_readings_route():
     the console render the dashboard health donut without a live probe per host.
     Read-only; the console computes the verdict + freshness from these."""
     return {"hosts": get_all_host_health(), "now": time.time()}
+
+
+# ---------------------------------------------------------------------------
+# Per-host performance history (the host page's CPU / memory / load / disk
+# charts). The agent has always reported these scalars on its metrics heartbeat;
+# db.insert_metric_sample appends them and this serves them back for one host.
+#
+# ONE HOST AT A TIME, on purpose. The view that asked for the whole fleet's
+# series at once was removed and has not been restored: the question an operator
+# has is "what has THIS host been doing", and a fleet-wide series costs a scan of
+# every host's history to answer a question the dashboard's health tiles already
+# answer per host.
+# ---------------------------------------------------------------------------
+# How often the heartbeat path is allowed to run the (whole-table) compaction.
+# Every metrics heartbeat of every host comes through there, so without this a
+# hundred-host fleet would compact a hundred times a minute to delete the same
+# nothing. Five minutes keeps the table within one bucket of its bound at all
+# times and costs one pass per interval however large the fleet is.
+_METRICS_COMPACT_EVERY_S = float(os.getenv("SYSIBLE_METRICS_COMPACT_INTERVAL", "300"))
+_metrics_compacted_at = 0.0
+_metrics_compact_lock = threading.Lock()
+
+
+def _maybe_compact_metrics(now: float | None = None) -> bool:
+    """Run the metric_samples compaction if it is due. Returns whether it ran.
+
+    Called from the heartbeat, so like _maybe_auto_update_agent it must be cheap
+    and must NEVER raise — a skipped compaction is a table that is briefly larger
+    than its bound, where an exception would fail the heartbeat and take the host
+    offline in the console. The lock is held for a float compare and a store, not
+    across the compaction, and is what stops two heartbeats landing together from
+    both deciding they are the one to run it."""
+    now = time.time() if now is None else now
+    global _metrics_compacted_at
+    try:
+        with _metrics_compact_lock:
+            if (now - _metrics_compacted_at) < _METRICS_COMPACT_EVERY_S:
+                return False
+            _metrics_compacted_at = now
+        compact_metric_samples(now)
+        return True
+    except Exception:
+        return False
+
+
+@app.get("/metrics/timeseries/{host_id}", dependencies=[Depends(require_api_key)])
+def get_host_timeseries_route(host_id: str, window: float = 0.0):
+    """One host's performance history, oldest first, for the host page's charts.
+
+    `window` is how many seconds back to read; 0 (the default) means the whole
+    retained window. It is clamped to what is retained rather than refused, so a
+    bookmarked link asking for a month returns the week that exists.
+
+    The response states the resolution it is serving — `fine_s` is how much of
+    the tail is at full per-heartbeat resolution and `bucket_s` the width
+    everything older was averaged into — because a chart drawn from averaged
+    buckets has flattened its spikes and must be able to say so."""
+    window = metrics_window_seconds() if not window or window <= 0 else \
+        min(float(window), metrics_window_seconds())
+    now = time.time()
+    return {
+        "host_id": host_id,
+        "samples": get_metric_series(host_id, since=now - window, now=now),
+        "fields": list(METRIC_FIELDS),
+        "now": now,
+        "window_s": window,
+        "retention_s": metrics_window_seconds(),
+        "fine_s": metrics_fine_seconds(),
+        "bucket_s": metrics_bucket_seconds(),
+    }
 
 
 _CTRL_IDENTITY_CACHE = {"ts": 0.0, "val": None}
@@ -3686,7 +4050,11 @@ def _read_update_log(lines=0):
             out = f"(no update output yet: {proc.stderr.strip() or 'journalctl returned nothing'})"
         return out
     except FileNotFoundError:
-        return "(journalctl not available on this host)"
+        # No journal either -- in a container there never was one. Point at
+        # where the output actually is instead of naming a missing tool.
+        return ("(no update log on disk, and this Controller has no systemd "
+                "journal — it is running in a container. The update output is "
+                "on the container's own log: `sysiblectl controller logs`.)")
     except subprocess.TimeoutExpired:
         return "(timed out reading the update log)"
 

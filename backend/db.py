@@ -38,6 +38,62 @@ except ValueError:
     _ACTIVITY_LOG_MAX_ROWS = 500000
 
 
+# ---------------------------------------------------------------------------
+# metric_samples retention (see the table definition in init_db)
+#
+# This table is ROLLING HISTORY, not a record: it exists so the host page can
+# draw CPU/memory/load/disk over time, and every row in it is throwaway. The
+# three knobs below are what keep it from growing without bound, and they are
+# read on every compaction rather than at import so a deployment can change them
+# with an environment variable and a restart.
+#
+#   WINDOW  how far back the charts go. Anything older is deleted outright.
+#   FINE    how much of that window keeps every sample exactly as reported.
+#   BUCKET  the bucket width everything older than FINE is averaged into.
+#
+# At the defaults (7d / 6h / 15m) and the agent's 60s metrics interval, one host
+# costs ~360 full-resolution rows plus ~650 bucket rows — a bit over 1000, flat,
+# however long the host stays enrolled. The alternative, keeping 7 days at full
+# resolution, is 10,080 rows per host and ten times that on disk for history
+# nobody reads at that zoom.
+# ---------------------------------------------------------------------------
+def _env_seconds(name, default):
+    try:
+        v = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
+    # A zero or negative window would mean "delete everything on every write".
+    # Treat it as "use the default" rather than as an instruction to keep no
+    # history at all; switching the charts off is not an env-var's job.
+    return float(default) if v <= 0 else v
+
+
+def metrics_window_seconds():
+    """How much history the charts may show (and the table may hold)."""
+    return _env_seconds("SYSIBLE_METRICS_WINDOW", 7 * 24 * 3600)
+
+
+def metrics_fine_seconds():
+    """How much of the newest history stays at full (per-heartbeat) resolution."""
+    return _env_seconds("SYSIBLE_METRICS_FINE_WINDOW", 6 * 3600)
+
+
+def metrics_bucket_seconds():
+    """Bucket width that older samples are averaged down into."""
+    return _env_seconds("SYSIBLE_METRICS_BUCKET", 900)
+
+
+# The scalar series the charts draw, in the order the table stores them. Kept as
+# one list so the schema, the insert, the read and the downsampler cannot
+# disagree about which columns exist — they all derive from this.
+METRIC_FIELDS = ("cpu", "mem", "swap", "disk", "load1",
+                 "net_rx", "net_tx", "io_r", "io_w", "procs")
+# Fields that are whole numbers (percentages and counts). Averaging a bucket
+# produces a float, and these are rounded back so a downsampled disk reading is
+# 41, not 40.99999999999999.
+_METRIC_INT_FIELDS = frozenset(("mem", "swap", "disk", "procs"))
+
+
 def _connect():
     """Single choke point for every DB connection in this file (was
     `sqlite3.connect(DB_PATH)` repeated ~25 times with no timeout/journal
@@ -243,15 +299,69 @@ def init_db():
         )
 
     # -----------------------------------------------------
-    # Migration: the Fleet Performance view and its per-host drill-down were
-    # removed, taking the `metric_samples` time-series and `host_snapshot`
-    # tables with them. Nothing writes or reads either any more, so drop them
-    # on upgraded databases to reclaim the space - they held throwaway rolling
-    # history (26h retention), never a record of anything. Idempotent
+    # Migration: the per-host snapshot drill-down (`host_snapshot`: one blob of
+    # top processes, per-core CPU, per-mount detail) went with the Fleet
+    # Performance view and has not come back. Nothing writes or reads it, so
+    # drop it on upgraded databases to reclaim the space. Idempotent
     # (IF EXISTS), so fresh installs and repeated starts are unaffected.
+    #
+    # `metric_samples` was dropped here too and is NOT any more: the host page
+    # draws CPU/memory/load/disk over time again (see the table below). A
+    # database upgraded from before the removal may still carry the old table,
+    # in the old shape; that case is handled where the table is created, by
+    # shape rather than by a blanket DROP, because a DROP on every start would
+    # wipe the charts' history on every restart.
     # -----------------------------------------------------
-    cur.execute("DROP TABLE IF EXISTS metric_samples")
     cur.execute("DROP TABLE IF EXISTS host_snapshot")
+
+    # -----------------------------------------------------
+    # Rolling per-host performance history, one row per metrics heartbeat.
+    #
+    # This is what the host page's CPU / memory / load / disk charts read. The
+    # agent has always sent these scalars (host_agent/agent.py::_collect_metrics)
+    # and the heartbeat has always thrown all but the newest away into
+    # host_health, which is a single overwritten row and so can only ever answer
+    # "right now" — never "what happened overnight", which is the question an
+    # operator looking at a slow memory leak or last night's load spike is
+    # actually asking.
+    #
+    # BOUNDED BY DESIGN. Every row here is disposable: see the WINDOW / FINE /
+    # BUCKET knobs at the top of this file and compact_metric_samples() below,
+    # which deletes past the window and averages the rest down into buckets. The
+    # table must never be treated as a record of anything — it is not backed up
+    # as one, nothing audits from it, and it is sized to stay flat per host
+    # rather than to grow with uptime.
+    #
+    # (host_id, ts) is the primary key, which in SQLite also gives the index the
+    # charts' `WHERE host_id = ? AND ts >= ?` range scan needs, so there is no
+    # second index to keep. Two samples for one host at the identical float
+    # timestamp replace rather than duplicate.
+    #
+    # A database upgraded from before the removal may carry the OLD table under
+    # this name, in a shape this code does not know (it was dropped three months
+    # ago and its definition went with it). Rather than ALTER towards it and hope
+    # — a missing NOT NULL column or absent primary key would fail the insert, or
+    # silently duplicate every sample — the table is checked by shape and rebuilt
+    # if it does not match. Nothing is lost: every row in it is rolling history,
+    # and after the removal there is at most a stale day of it. The check is what
+    # makes this safe to run on every start; a plain DROP + CREATE here would
+    # throw away the charts' history on every restart of the controller.
+    # -----------------------------------------------------
+    _ms = cur.execute("PRAGMA table_info(metric_samples)").fetchall()
+    if _ms:
+        _cols = {r[1] for r in _ms}
+        _pk = {r[1] for r in _ms if r[5]}
+        if not set(METRIC_FIELDS) <= _cols or _pk != {"host_id", "ts"}:
+            cur.execute("DROP TABLE metric_samples")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS metric_samples (
+        host_id TEXT NOT NULL,
+        ts REAL NOT NULL,
+        cpu REAL, mem REAL, swap REAL, disk REAL, load1 REAL,
+        net_rx REAL, net_tx REAL, io_r REAL, io_w REAL, procs REAL,
+        PRIMARY KEY (host_id, ts)
+    )
+    """)
 
     # -----------------------------------------------------
     # Latest fleet-HEALTH reading per host (one row, overwritten each metrics
@@ -781,6 +891,34 @@ def init_db():
     cur.execute("PRAGMA table_info(activity_log)")
     if "source" not in {c[1] for c in cur.fetchall()}:
         cur.execute("ALTER TABLE activity_log ADD COLUMN source TEXT")
+    # Reports ask for "everything in March" — a date RANGE over a table capped at
+    # half a million rows. Without an index on timestamp that is a full scan per
+    # report; with one it is a range seek. Also index source, because the feed's
+    # default view asks for one class of caller and the sweeps outnumber operator
+    # actions by orders of magnitude, so the filter has to happen in SQLite rather
+    # than in the browser.
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_log (timestamp)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_activity_source_id ON activity_log (source, id)")
+    # -----------------------------------------------------
+    # Syslog offload. One row, like the other single-setting tables. The CURSOR
+    # lives here beside the config and not in a file, so it is in the same
+    # transaction domain as the log it tracks and survives whatever survives the
+    # database. `sent` and `last_error` are state an operator needs to answer
+    # "is anything actually leaving?" — a forwarder whose only evidence is at the
+    # far end cannot be debugged from here.
+    # -----------------------------------------------------
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS log_forwarding (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        config_json TEXT,
+        cursor_id INTEGER DEFAULT 0,
+        sent INTEGER DEFAULT 0,
+        last_sent_at REAL,
+        last_error TEXT,
+        last_error_at REAL
+    )
+    """)
+
     cur.execute("""
     CREATE TABLE IF NOT EXISTS audit_chain_head (
         chain TEXT PRIMARY KEY,
@@ -1083,6 +1221,14 @@ def delete_agent(host_id):
             "DELETE FROM agent_results WHERE host_id=?",
             (host_id,)
         )
+        # The host's chart history goes with the host, in the same transaction:
+        # a disenrolled id has no page to draw it on, and leaving the rows would
+        # accumulate against ids nothing can display. Also stops a re-enrolled
+        # host that happens to reuse an id from inheriting a stranger's graph.
+        cur.execute(
+            "DELETE FROM metric_samples WHERE host_id=?",
+            (host_id,)
+        )
 
         conn.commit()
 
@@ -1102,7 +1248,11 @@ def decommission_wipe():
             n = 0
         for tbl in ("agents", "agent_tasks", "agent_results",
                     "enroll_tokens", "agent_integrity", "agent_ssh_state",
-                    "pending_become", "controller_config"):
+                    "pending_become", "controller_config",
+                    # Per-host chart history. A decommissioned controller that
+                    # manages no hosts must not still be holding a week of their
+                    # CPU and memory readings.
+                    "metric_samples"):
             try:
                 cur.execute(f"DELETE FROM {tbl}")
             except Exception:
@@ -1166,6 +1316,165 @@ def get_all_host_health():
             "hyp": r["hyp"], "vms": r["vms"], "vm_names": vm_names,
         }
     return out
+
+
+# =========================================================
+# METRIC SAMPLES (rolling per-host performance history)
+# =========================================================
+
+def insert_metric_sample(host_id, ts, metrics):
+    """Append ONE performance sample for a host from what its heartbeat carried.
+
+    `metrics` is the agent's raw metrics dict; only the scalars in METRIC_FIELDS
+    are taken and anything absent is stored as NULL, so an older agent that sends
+    four of them writes four and the charts simply have no line for the rest.
+    Values that are not numbers are discarded rather than stored as text — the
+    charts do arithmetic on these, and one string in the column would poison a
+    bucket average.
+
+    Called on the heartbeat path beside upsert_host_health. Best-effort at the
+    call site, like that one: a missed sample is a gap in a chart, where a raised
+    exception would fail the heartbeat itself."""
+    row = {}
+    for f in METRIC_FIELDS:
+        v = (metrics or {}).get(f)
+        if v is None or isinstance(v, bool):
+            # bool is an int subclass; `True` in a CPU column would chart as 1%.
+            row[f] = None
+            continue
+        try:
+            row[f] = float(v)
+        except (TypeError, ValueError):
+            row[f] = None
+    cols = ", ".join(("host_id", "ts") + METRIC_FIELDS)
+    marks = ", ".join("?" * (2 + len(METRIC_FIELDS)))
+    conn = _connect()
+    try:
+        conn.execute(f"INSERT OR REPLACE INTO metric_samples ({cols}) VALUES ({marks})",
+                     [host_id, float(ts)] + [row[f] for f in METRIC_FIELDS])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_metric_series(host_id, since=None, now=None):
+    """One host's performance history, oldest first:
+        [{"ts": float, "cpu": .., "mem": .., ...}, ...]
+
+    `since` is an absolute epoch cut-off; it is clamped to the retention window,
+    because a caller asking for a month cannot be given one and should get the
+    week that exists rather than silently fewer rows than it believes. Values are
+    returned as stored, NULLs included, so the charts can draw a gap where a host
+    was offline instead of a straight line across it."""
+    now = time.time() if now is None else float(now)
+    floor = now - metrics_window_seconds()
+    since = floor if since is None else max(float(since), floor)
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT ts, " + ", ".join(METRIC_FIELDS) + " FROM metric_samples "
+            "WHERE host_id = ? AND ts >= ? ORDER BY ts ASC",
+            (host_id, since),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{"ts": r["ts"], **{f: r[f] for f in METRIC_FIELDS}} for r in rows]
+
+
+def compact_metric_samples(now=None):
+    """Hold metric_samples to its bounded size. Returns (deleted, bucketed).
+
+    Two passes, both idempotent, in one transaction:
+
+      1. Everything older than the retention window is DELETED. This is the only
+         thing stopping the table from growing for as long as a host stays
+         enrolled.
+      2. Everything older than the fine window is AVERAGED DOWN into fixed
+         buckets — many per-minute rows become one row per bucket, stamped at the
+         bucket's start. Running it again is a no-op, and literally so: a bucket
+         already holding exactly one row at its own start is not re-aggregated
+         and not rewritten. Without that test every pass re-wrote every bucket
+         row in the table — tens of thousands of identical writes a minute on a
+         real fleet, for nothing.
+
+    What this trades away, deliberately: a minute-long spike older than the fine
+    window is averaged into its bucket and stops being visible at its true
+    height. Peaks are preserved where an operator goes looking for them — the
+    recent, full-resolution end — and the alternative (a max column per field)
+    doubles the table to sharpen history nobody reads at that zoom. The charts
+    label which resolution they are drawing so the flattening is never silent.
+
+    Takes `now` so tests can place a sample anywhere in the window without
+    waiting for one."""
+    now = time.time() if now is None else float(now)
+    horizon = now - metrics_window_seconds()
+    fine_cutoff = now - metrics_fine_seconds()
+    bucket = metrics_bucket_seconds()
+    # A bucket wider than the coarse part of the window would collapse all of
+    # history into one or two points; a bucket of zero would divide by zero.
+    # Neither is worth failing a heartbeat over, so clamp instead.
+    bucket = min(max(bucket, 1.0), max(metrics_window_seconds() / 4.0, 1.0))
+
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        deleted = cur.execute("DELETE FROM metric_samples WHERE ts < ?",
+                              (horizon,)).rowcount or 0
+        # Read the aggregates BEFORE deleting the rows they come from. Doing it
+        # as one INSERT ... SELECT would have the insert read a table the same
+        # statement is rewriting; this way each step is plain and the whole thing
+        # is one transaction either way.
+        #
+        # HAVING skips buckets that are already collapsed — one row, sitting on
+        # the bucket's own start — so a steady state costs only the one or two
+        # buckets that have just aged out of the fine window.
+        #
+        # The bucket_ts floor is below every row in its bucket, so the oldest
+        # bucket of all can start before the retention horizon. Those are left
+        # out rather than written: a row stamped outside the window would be
+        # deleted by the next pass anyway, which is what made this function
+        # delete two rows it had itself just created.
+        aggs = cur.execute(
+            "SELECT host_id, CAST(ts / ? AS INTEGER) * ? AS bucket_ts, "
+            + ", ".join(f"AVG({f})" for f in METRIC_FIELDS) +
+            " FROM metric_samples WHERE ts < ? GROUP BY host_id, bucket_ts "
+            "HAVING bucket_ts >= ? AND (COUNT(*) > 1 OR MIN(ts) <> bucket_ts)",
+            (bucket, bucket, fine_cutoff, horizon),
+        ).fetchall()
+        bucketed = 0
+        if aggs:
+            # Only the rows that are NOT already a bucket start. The canonical
+            # row of each bucket is left in place to be overwritten by the
+            # aggregate below; deleting everything older than the cut-off would
+            # also take the already-collapsed buckets that HAVING just excluded,
+            # and nothing would put them back.
+            cur.execute(
+                "DELETE FROM metric_samples "
+                "WHERE ts < ? AND ts <> CAST(ts / ? AS INTEGER) * ?",
+                (fine_cutoff, bucket, bucket))
+            rows = []
+            for a in aggs:
+                vals = []
+                for f, v in zip(METRIC_FIELDS, a[2:]):
+                    # AVG over a bucket where every row was NULL is NULL, which
+                    # is the right answer: that metric was never reported.
+                    if v is None:
+                        vals.append(None)
+                    elif f in _METRIC_INT_FIELDS:
+                        vals.append(float(round(v)))
+                    else:
+                        vals.append(round(v, 3))
+                rows.append([a[0], float(a[1])] + vals)
+            cols = ", ".join(("host_id", "ts") + METRIC_FIELDS)
+            marks = ", ".join("?" * (2 + len(METRIC_FIELDS)))
+            cur.executemany(
+                f"INSERT OR REPLACE INTO metric_samples ({cols}) VALUES ({marks})", rows)
+            bucketed = len(rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return deleted, bucketed
 
 
 def mark_config_poll(host_id, ts=None):
@@ -2880,21 +3189,54 @@ def get_agent_hostname(host_id):
     return (row[0] if row else None) or host_id
 
 
-def get_activity_log(limit=200, since_id=0, source=None):
+ACTIVITY_SOURCES = ("user", "api", "automation", "schedule")
+
+
+def _activity_where(source):
+    """(sql-fragment, args) selecting one class of caller, or ("", []) for all.
+
+    `source` may name one class or several, comma-separated — the feed's chips
+    ask for one, a report asks for "everything a person or a schedule did".
+    An unknown name selects nothing rather than quietly widening to everything:
+    a filter that cannot be honoured must not answer with the unfiltered set."""
+    if not source:
+        return "", []
+    names = [s.strip() for s in str(source).split(",") if s.strip()]
+    if not names:
+        return "", []
+    if any(n not in ACTIVITY_SOURCES for n in names):
+        return "0", []          # no such class — match nothing, not everything
+    marks = ", ".join("?" for _ in names)
+    return f"COALESCE(source, 'api') IN ({marks})", list(names)
+
+
+def get_activity_log(limit=200, since_id=0, source=None, before_id=0):
     """Newest-first activity rows. `source` filters to one class of caller —
-    'user', 'api' or 'automation' — so an operator can read what PEOPLE did
-    without the controller's own read-only sweeps burying it. Rows written before
-    the column existed have source NULL and are treated as 'api', which is what
-    they were (the pre-existing feed was overwhelmingly key-only dispatch)."""
+    'user', 'api', 'automation' or 'schedule' — so an operator can read what
+    PEOPLE did without the controller's own read-only sweeps burying it. Rows
+    written before the column existed have source NULL and are treated as 'api',
+    which is what they were (the pre-existing feed was overwhelmingly key-only
+    dispatch).
+
+    The filter is applied HERE, in SQL, before the LIMIT. Filtering after the
+    limit — fetch the newest 200 of everything, then narrow in the browser —
+    is what made the feed look like it only held today: on a fleet of any size
+    the sweeps fill those 200 rows within hours, so the handful of operator
+    actions that survived the narrowing were all that was left to show.
+
+    `before_id` pages BACKWARDS: rows older than that id, newest-first. That is
+    how the console reaches last week without asking for every row since.
+    `since_id` is the forward/incremental poll and takes precedence."""
     conn = _connect()
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
     cols = "id, timestamp, username, host, description, command, COALESCE(source, 'api') AS source"
-    where = ""
-    args_pre = []
-    if source in ("user", "api", "automation"):
-        where = "COALESCE(source, 'api') = ? AND "
-        args_pre = [source]
+    src_sql, src_args = _activity_where(source)
+
+    def _where(*extra):
+        parts = [p for p in ([src_sql] + list(extra)) if p]
+        return ("WHERE " + " AND ".join(parts)) if parts else ""
+
     if since_id and since_id > 0:
         # Incremental poll: select the CONTIGUOUS oldest-unseen window above since_id
         # (ORDER BY id ASC), not the newest `limit`. A plain `id > since_id ORDER BY id
@@ -2903,21 +3245,190 @@ def get_activity_log(limit=200, since_id=0, source=None):
         # gets them again (audit-feed data loss during a fleet-wide burst). We keep the
         # newest-first RESPONSE shape by reversing, so callers are unaffected.
         cur.execute(
-            f"SELECT {cols} FROM activity_log WHERE {where}id > ? ORDER BY id ASC LIMIT ?",
-            (*args_pre, since_id, limit),
+            f"SELECT {cols} FROM activity_log {_where('id > ?')} ORDER BY id ASC LIMIT ?",
+            (*src_args, since_id, limit),
         )
         rows = [dict(r) for r in cur.fetchall()]
         rows.reverse()
+    elif before_id and before_id > 0:
+        # Page back: the newest `limit` rows OLDER than before_id.
+        cur.execute(
+            f"SELECT {cols} FROM activity_log {_where('id < ?')} ORDER BY id DESC LIMIT ?",
+            (*src_args, before_id, limit),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
     else:
         # Initial / latest-N view: newest-first.
         cur.execute(
-            f"SELECT {cols} FROM activity_log {('WHERE ' + where[:-5]) if where else ''} "
-            "ORDER BY id DESC LIMIT ?",
-            (*args_pre, limit),
+            f"SELECT {cols} FROM activity_log {_where()} ORDER BY id DESC LIMIT ?",
+            (*src_args, limit),
         )
         rows = [dict(r) for r in cur.fetchall()]
     conn.close()
     return rows
+
+
+def count_activity_sources():
+    """How many retained rows each class of caller holds, plus the id of the
+    oldest and newest retained row and their timestamps.
+
+    The feed's chips used to count only what the browser had already fetched, so
+    "People 0 · Automation 23" meant "none of the newest 23 rows were a person"
+    while the log itself held thousands of them. A count has to come from the
+    table or it is not a count."""
+    conn = _connect()
+    cur = conn.cursor()
+    out = {"counts": {s: 0 for s in ACTIVITY_SOURCES}, "total": 0,
+           "oldest_id": 0, "newest_id": 0, "oldest_ts": None, "newest_ts": None}
+    try:
+        for src, n in cur.execute(
+                "SELECT COALESCE(source, 'api'), COUNT(*) FROM activity_log GROUP BY 1"):
+            out["counts"][src] = out["counts"].get(src, 0) + n
+            out["total"] += n
+        row = cur.execute("SELECT MIN(id), MAX(id), MIN(timestamp), MAX(timestamp) "
+                          "FROM activity_log").fetchone()
+        if row and row[1]:
+            out["oldest_id"], out["newest_id"] = row[0] or 0, row[1] or 0
+            out["oldest_ts"], out["newest_ts"] = row[2], row[3]
+    finally:
+        conn.close()
+    return out
+
+
+def activity_between(start_ts, end_ts, source=None, limit=0):
+    """Every retained activity row in [start_ts, end_ts), oldest-first — the
+    report's reading of the log. `limit` of 0 means no cap: a monthly report
+    that silently stopped at 200 rows would be worse than no report at all.
+    Callers that must bound the response pass one explicitly."""
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cols = "id, timestamp, username, host, description, command, COALESCE(source, 'api') AS source"
+    src_sql, src_args = _activity_where(source)
+    parts = [p for p in (src_sql, "timestamp >= ?", "timestamp < ?") if p]
+    sql = (f"SELECT {cols} FROM activity_log WHERE " + " AND ".join(parts)
+           + " ORDER BY timestamp ASC, id ASC")
+    args = [*src_args, float(start_ts), float(end_ts)]
+    if limit and limit > 0:
+        sql += " LIMIT ?"
+        args.append(int(limit))
+    rows = [dict(r) for r in cur.execute(sql, args)]
+    conn.close()
+    return rows
+
+
+def _forward_row():
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM log_forwarding WHERE id=1")
+    row = cur.fetchone()
+    if row is None:
+        cur.execute("INSERT OR IGNORE INTO log_forwarding (id, config_json) VALUES (1, NULL)")
+        conn.commit()
+        cur.execute("SELECT * FROM log_forwarding WHERE id=1")
+        row = cur.fetchone()
+    out = dict(row) if row else {}
+    conn.close()
+    return out
+
+
+def get_log_forwarding():
+    """{config, cursor_id, sent, last_sent_at, last_error, last_error_at}.
+
+    The config is returned RAW (as stored); callers normalize it through
+    backend.log_forward so there is one place that decides what a valid value is.
+    """
+    row = _forward_row()
+    cfg = {}
+    if row.get("config_json"):
+        try:
+            cfg = json.loads(row["config_json"])
+        except (TypeError, ValueError):
+            cfg = {}
+    return {"config": cfg if isinstance(cfg, dict) else {},
+            "cursor_id": row.get("cursor_id") or 0,
+            "sent": row.get("sent") or 0,
+            "last_sent_at": row.get("last_sent_at"),
+            "last_error": row.get("last_error") or "",
+            "last_error_at": row.get("last_error_at")}
+
+
+def set_log_forwarding(config: dict, start_at=None):
+    """Store the config. `start_at` sets the cursor — used when forwarding is
+    switched ON, so an operator chooses between 'from now' (the id of the newest
+    row) and 'everything retained' (0) instead of discovering which it did by
+    watching a SIEM fill up with months of history."""
+    _forward_row()           # make sure the row exists
+    conn = _connect()
+    cur = conn.cursor()
+    if start_at is None:
+        cur.execute("UPDATE log_forwarding SET config_json=? WHERE id=1",
+                    (json.dumps(config or {}),))
+    else:
+        cur.execute("UPDATE log_forwarding SET config_json=?, cursor_id=?, "
+                    "last_error='', last_error_at=NULL WHERE id=1",
+                    (json.dumps(config or {}), int(start_at)))
+    conn.commit()
+    conn.close()
+    return get_log_forwarding()
+
+
+def record_forward_progress(last_id: int, count: int):
+    """Advance the cursor to the last row the collector took, and clear the
+    error. Called only after a send returned, so a row is never skipped because
+    a send failed."""
+    conn = _connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE log_forwarding SET cursor_id=?, sent=COALESCE(sent,0)+?, "
+                "last_sent_at=?, last_error='', last_error_at=NULL WHERE id=1",
+                (int(last_id), int(count), time.time()))
+    conn.commit()
+    conn.close()
+
+
+def record_forward_error(message: str):
+    """Remember why nothing is leaving. The cursor is untouched: the rows that
+    did not go out are still owed."""
+    conn = _connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE log_forwarding SET last_error=?, last_error_at=? WHERE id=1",
+                (str(message or "")[:500], time.time()))
+    conn.commit()
+    conn.close()
+
+
+def activity_since(cursor_id: int, limit: int = 500, source=None):
+    """Activity rows with id > cursor_id, OLDEST FIRST, including the chain hash.
+
+    Oldest-first and contiguous because this feeds the syslog forwarder, which
+    advances a cursor: the newest-N shape get_activity_log returns for the
+    console would silently skip everything between the cursor and the newest N
+    during a fleet-wide burst, and a skipped audit row is never coming back.
+    entry_hash rides along so a collector's copy can be reconciled against the
+    controller's own tamper-evident chain.
+    """
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    src_sql, src_args = _activity_where(source)
+    where = "id > ?" + (f" AND {src_sql}" if src_sql else "")
+    rows = [dict(r) for r in cur.execute(
+        "SELECT id, timestamp, username, host, description, command, "
+        "COALESCE(source, 'api') AS source, entry_hash "
+        f"FROM activity_log WHERE {where} ORDER BY id ASC LIMIT ?",
+        (int(cursor_id), *src_args, int(limit)))]
+    conn.close()
+    return rows
+
+
+def newest_activity_id():
+    """The id of the newest retained row, or 0. 'Start forwarding from now'."""
+    conn = _connect()
+    cur = conn.cursor()
+    row = cur.execute("SELECT MAX(id) FROM activity_log").fetchone()
+    conn.close()
+    return (row[0] if row and row[0] else 0)
 
 
 def get_administrator(username):

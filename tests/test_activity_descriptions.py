@@ -154,12 +154,24 @@ def test_no_filter_still_returns_everything(controller, superuser_headers):
     assert {e["source"] for e in rows} >= {"user", "api", "automation"}
 
 
-def test_an_unknown_filter_value_is_ignored_rather_than_returning_nothing(
+def test_an_unknown_filter_value_is_refused_rather_than_answered_wrongly(
         controller, superuser_headers):
+    """This used to assert the opposite — that an unknown value was IGNORED and
+    the unfiltered feed returned — on the reasoning that an empty feed is worse
+    than an unfiltered one. Both are wrong answers to a question the controller
+    did not understand: the first reads as "this is what people did" when it is
+    everything, the second as "nobody did anything". There is a third option,
+    which is to say so. The console only ever sends names from a closed set, so
+    nothing in the UI can reach this; a hand-typed URL or an API client gets a
+    400 naming the names that exist."""
     _seed()
-    rows = controller.get("/activity-log?source=bogus",
-                          headers=superuser_headers).json()["entries"]
-    assert len(rows) >= 3
+    r = controller.get("/activity-log?source=bogus", headers=superuser_headers)
+    assert r.status_code == 400, r.text
+    assert "bogus" in r.text and "automation" in r.text
+
+    # And one bad name in a list does not quietly widen the whole query.
+    r2 = controller.get("/activity-log?source=user,bogus", headers=superuser_headers)
+    assert r2.status_code == 400, r2.text
 
 
 def test_rows_written_before_the_column_existed_read_as_api(controller, superuser_headers):

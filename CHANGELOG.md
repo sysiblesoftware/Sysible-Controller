@@ -4,6 +4,38 @@ All notable changes to the Sysible Controller are recorded here.
 
 ## Unreleased
 
+### Added — per-host performance charts (CPU, memory, load, disk over time)
+
+- **Each host's page charts what it has been doing**, beside the posture rows that
+  already name the same readings. Reported as "I used to be able to see cpu, memory
+  and other charts on each host in controller. Where do I see that now?" — and the
+  answer was nowhere: the Fleet Performance removal took the time-series with it and
+  left `host_health`, which is one row per host, overwritten on every heartbeat. A
+  single overwritten row can say what memory is **now** and can never say whether it
+  climbed all night.
+- **No agent change, so no host is flagged outdated.** The agent was deliberately
+  left untouched by the removal and has gone on sending every one of these scalars
+  on its metrics heartbeat; the controller simply stops throwing them away. Any byte
+  changed in `agent.py` re-hashes `AGENT_VERSION` and marks the whole fleet for
+  update, which this is not worth.
+- **Four plots, not one with four lines.** A percentage and a load average do not
+  share an axis, and a two-scale chart can make any pair of series look correlated.
+  One shared crosshair reads all four at the same moment; an offline host is a **gap**,
+  not a straight line drawn through hours nobody measured. Readings are also available
+  as a table of values, and the window is selectable (1h / 6h / 24h / 7d).
+- **The history is bounded, by design.** `metric_samples` is rolling history, never a
+  record: readings past `SYSIBLE_METRICS_WINDOW` (7 days) are deleted, and those older
+  than `SYSIBLE_METRICS_FINE_WINDOW` (6 hours) are averaged into
+  `SYSIBLE_METRICS_BUCKET` (15-minute) buckets. That holds one host to roughly a
+  thousand rows however long it stays enrolled, instead of the 10,080 a week at full
+  resolution would cost. The charts say when they are drawing averages, because
+  averaging flattens a short spike and a chart that does that quietly is lying. A
+  host's history is deleted with the host, and by `decommission-wipe`.
+- **Served per host only**: `GET /metrics/timeseries/{host_id}` and the console's
+  `/api/host-metrics/{host_id}` (read-only, so an auditor can see them). The
+  fleet-wide Performance view and the `host_snapshot` drill-down stay removed — see
+  below.
+
 ### Added — Sysible Relay (bastion / jump-box transport)
 
 - Administer hosts the controller cannot reach directly. Instead of dialling the
@@ -53,6 +85,10 @@ All notable changes to the Sysible Controller are recorded here.
   throwaway rolling history, so nothing is migrated). Bookmarked `?view=perf` /
   `?view=topology` links land on the Dashboard. Auditors now see the Dashboard, Update
   Hosts, Activity & Logs and the Documentation.
+- **Since superseded in part.** `metric_samples` and a per-host series route came back
+  for the host-page charts above; the FLEET-WIDE Performance view, `/api/fleet-metrics`,
+  the `host_snapshot` drill-down and its routes did not, and Network Topology moved to
+  the Visualizer's Fleet Topology view rather than returning here.
 - **Unchanged:** the dashboard's fleet-health grading, the per-host health readings
   (`/metrics/fleet-health`), alert thresholds and the agent's metrics heartbeat all
   stay — they never depended on the removed views. The agent itself is untouched, so

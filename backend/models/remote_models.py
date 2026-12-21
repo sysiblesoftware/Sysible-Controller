@@ -62,6 +62,13 @@ class ExecRequest(BaseModel):
     description: Optional[str] = None  # human label for the activity log
     log: bool = True  # False for background/internal reads (e.g. user-list sync)
     become_password: Optional[str] = None  # admin's sudo password for password-sudo hosts (RAM only)
+    # An unattended run the controller's own scheduler started. It carries no
+    # operator token by design, and the tokenless branch of this route used to
+    # write no activity row at all — so a nightly fleet patch left no trace in
+    # the feed. Only reachable tokenless from a controller-internal caller
+    # (_authorize_exec refuses any other tokenless request), so this cannot be
+    # used by a key-holder off the network to forge a schedule.
+    scheduled: bool = False
 
 
 class RepairTrustRequest(BaseModel):

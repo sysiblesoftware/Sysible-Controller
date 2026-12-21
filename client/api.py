@@ -266,11 +266,18 @@ def get_agents():
     return _request("GET", "/agents").get("agents", [])
 
 
-def log_action(host: str, description: str):
+def log_action(host: str, description: str, scheduled: bool = False):
     """Record ONE attributed activity-feed entry — a grouped summary for a
     multi-host tool run, so the feed shows "List disks · dev1, prod1" instead of
-    one row per host. See backend POST /activity."""
-    return _request("POST", "/activity", json={"host": host, "description": description})
+    one row per host. See backend POST /activity.
+
+    `scheduled` writes the scheduler's own per-run summary instead; it needs no
+    operator token (there is nobody logged in at 02:00) and the controller accepts
+    it only from the co-located BFF on loopback, recording it as 'schedule'."""
+    body = {"host": host, "description": description}
+    if scheduled:
+        body["scheduled"] = True
+    return _request("POST", "/activity", json=body)
 
 
 def get_fleet_health_readings():
@@ -278,6 +285,18 @@ def get_fleet_health_readings():
     failed-units/systemd/OOM), so the dashboard can render health without a live
     probe. Returns {"hosts": {host_id: {...}}, "now": float}."""
     return _request("GET", "/metrics/fleet-health")
+
+
+def get_metrics_timeseries(host_id: str, window: float = 0):
+    """One host's performance history for the host page's charts, oldest first:
+        {"host_id": .., "samples": [{"ts": float, "cpu": .., "mem": .., ...}],
+         "fields": [..], "now": float, "window_s": .., "retention_s": ..,
+         "fine_s": .., "bucket_s": ..}
+    `window` is seconds of history to read; 0 means the whole retained window.
+    The controller clamps it to what is actually retained."""
+    params = {"window": window} if window else None
+    return _request("GET", f"/metrics/timeseries/{quote(str(host_id), safe='')}",
+                    params=params)
 
 
 def get_edition():
@@ -602,9 +621,51 @@ def set_environment_sudo_default(name: str, required: bool):
                     json={"required": bool(required)})
 
 
-def get_activity_log(limit: int = 200, since_id: int = 0):
-    return _request("GET", "/activity-log",
-                    params={"limit": limit, "since_id": since_id}).get("entries", [])
+def get_activity_log(limit: int = 200, since_id: int = 0, source: str = "",
+                     before_id: int = 0):
+    """Activity rows, newest-first. `source` narrows to one class of caller
+    ('user' | 'api' | 'automation' | 'schedule', or several comma-separated) and
+    is applied by the controller BEFORE the limit, so asking for 200 operator
+    actions returns 200 operator actions. `before_id` pages back."""
+    params = {"limit": limit, "since_id": since_id}
+    if source:
+        params["source"] = source
+    if before_id:
+        params["before_id"] = before_id
+    return _request("GET", "/activity-log", params=params).get("entries", [])
+
+
+def get_activity_summary():
+    """Per-source row counts for the RETAINED log, plus its oldest/newest row.
+    The console's filter chips show these, so a count reflects the table rather
+    than whatever page the browser happens to hold."""
+    return _request("GET", "/activity-log/summary")
+
+
+def get_activity_between(start_ts: float, end_ts: float, source: str = "", limit: int = 0):
+    """Activity rows in [start_ts, end_ts), oldest-first — the report's read."""
+    params = {"start": start_ts, "end": end_ts}
+    if source:
+        params["source"] = source
+    if limit:
+        params["limit"] = limit
+    return _request("GET", "/activity-log/range", params=params).get("entries", [])
+
+
+def get_log_forwarding():
+    """Where the activity log is offloaded to, plus whether anything is leaving
+    (cursor, backlog, last error). Superuser-only on the controller."""
+    return _request("GET", "/log-forwarding")
+
+
+def set_log_forwarding(body: dict):
+    return _request("POST", "/log-forwarding", json=body)
+
+
+def test_log_forwarding(body: dict):
+    """Send ONE message to the collector in `body` without saving it. The reply
+    says what the send actually proves — over UDP, very little."""
+    return _request("POST", "/log-forwarding/test", json=body, timeout=30)
 
 
 def get_controller_log(lines: int = 400):

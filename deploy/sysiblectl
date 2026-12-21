@@ -375,6 +375,174 @@ _build_net_ready() {
   return 1
 }
 
+# -------------------------------------------------------------- disk space --
+#
+# EVERY BUILD NEEDS ROOM, AND NOTHING EVER CHECKED FOR IT. A full disk does not
+# announce itself; it announces whatever happens to fail first. Here that was
+# the container-DNS probe: the probe container could not create its own
+# directories, the check that ran it read a failed probe as a name-resolution
+# fault, and the operator was sent to edit /etc/docker/daemon.json for a disk
+# problem. Reported exactly that way, and it cost an evening.
+#
+# So a build the disk cannot fit is refused in two seconds, saying so plainly --
+# the same bargain _build_net_ready already makes for the network.
+_DISK_MIN_GB="${SYSIBLE_MIN_BUILD_SPACE_GB:-5}"
+
+# Where Docker actually writes -- asked, not assumed. A host can move its data
+# root, and then every number below would describe the wrong filesystem.
+_docker_root() {
+  local r=""
+  r="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+  [[ -n "$r" && -d "$r" ]] || r="/var/lib/docker"
+  [[ -d "$r" ]] || r="/"
+  printf '%s\n' "$r"
+}
+
+# -P keeps df to one line per filesystem however long the device name is.
+_free_mb() { df -Pm "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
+_gb()      { awk -v m="${1:-0}" 'BEGIN{printf "%.1f", m/1024}'; }
+_reclaimed() { printf '%s\n' "$1" | grep -iEo "Total reclaimed space:.*" | tail -1; }
+
+_build_disk_ready() {
+  case "${SYSIBLE_SKIP_DISK_CHECK:-}" in 1|true|yes|on) return 0 ;; esac
+  local root free need
+  root="$(_docker_root)"
+  free="$(_free_mb "$root")"
+  # A CHECK THAT CANNOT RUN MUST NOT BECOME A REFUSAL -- the same rule the
+  # certificate check follows. If df said nothing, let the build speak.
+  [[ -n "$free" ]] || return 0
+  need=$(( _DISK_MIN_GB * 1024 ))
+  (( free >= need )) && return 0
+  # AUTOMATED, BUT ASKED FOR. Deleting things on someone's server because a
+  # build was tight is not a decision a build command gets to make on its own,
+  # so this is opt-in -- and when it is on, it takes only the safe half (build
+  # cache, dangling images, journals, apt): never an image something uses, and
+  # never a volume. If that is enough, the build goes ahead and nobody is
+  # woken up; if it is not, the refusal below still happens, with the new
+  # numbers rather than the old ones.
+  case "${SYSIBLE_AUTO_RECLAIM:-}" in
+    1|true|yes|on)
+      _warn "Low on disk ($(_gb "$free") GB on $root). SYSIBLE_AUTO_RECLAIM is set,"
+      _warn "  so giving back build cache, dangling images, journals and apt cache."
+      cmd_disk --reclaim >/dev/null 2>&1 || true
+      free="$(_free_mb "$root")"
+      [[ -n "$free" ]] || return 0
+      if (( free >= need )); then
+        _ok "Reclaimed enough: $(_gb "$free") GB free on $root. Carrying on."
+        return 0
+      fi
+      _warn "  Still short after reclaiming."
+      ;;
+  esac
+  _err "Not enough disk to build. $(_gb "$free") GB free on $root, and a build of"
+  _err "  the whole stack needs about ${_DISK_MIN_GB} GB for layers and build cache."
+  _warn "  Nothing has been changed. See what can be given back, then take it:"
+  _warn "      $(basename "$0") disk"
+  _warn "      sudo $(basename "$0") disk --reclaim"
+  _warn "  Or have a tight build clear the safe caches for itself, every time:"
+  _warn "      sudo SYSIBLE_AUTO_RECLAIM=1 $(basename "$0") ..."
+  _warn "  Sure it fits? Move the bar, or skip the check:"
+  _warn "      sudo SYSIBLE_MIN_BUILD_SPACE_GB=2 $(basename "$0") ..."
+  _warn "      sudo SYSIBLE_SKIP_DISK_CHECK=1 $(basename "$0") ..."
+  return 1
+}
+
+# What is filling the disk, and what can be given back. REPORTS BY DEFAULT and
+# removes nothing: a command that deletes things the first time you type its
+# name to find out what it does is not one to run on a server.
+cmd_disk() {
+  local reclaim=0 aggressive=0
+  while (($#)); do
+    case "$1" in
+      --reclaim|-r) reclaim=1 ;;
+      --aggressive) aggressive=1 ;;
+      -v|--volumes)
+        # REFUSED DELIBERATELY, AND NOT A FLAG THAT EXISTS. `docker volume
+        # prune` deletes the named volumes holding Flashback's version store,
+        # the Controller's database and saved architecture diagrams. A command
+        # whose worst outcome should be "you pull an image again" must never
+        # also be the one that loses the fleet's backups.
+        _err "No. Named volumes hold your data — Flashback's version store, the"
+        _err "  Controller's database, saved architecture diagrams. This command"
+        _err "  never deletes them, and no flag makes it."
+        return 1 ;;
+      -h|--help)
+        printf '%s\n' \
+          "usage: $(basename "$0") disk [--reclaim] [--aggressive]" \
+          "" \
+          "  (no flags)    report what is using the disk and what is reclaimable" \
+          "  --reclaim     give back build cache, dangling images, old journals" \
+          "                and the apt cache. Named volumes are never touched." \
+          "  --aggressive  with --reclaim, ALSO drop images nothing is using." \
+          "                Those must be pulled or rebuilt before the next build."
+        return 0 ;;
+      *) _die "'$1' is not an option for disk. Try: $(basename "$0") disk --help" ;;
+    esac
+    shift
+  done
+  _need_docker
+  local root free
+  root="$(_docker_root)"
+  free="$(_free_mb "$root")"
+
+  _hdr "Disk holding Docker's data ($root)"
+  df -h "$root" 2>/dev/null | sed -n '1,2p'
+  printf '\n'
+  _hdr "What Docker is holding — RECLAIMABLE is what a prune gives back"
+  docker system df 2>/dev/null || _warn "  docker system df did not answer."
+
+  if command -v journalctl >/dev/null 2>&1; then
+    local j; j="$(journalctl --disk-usage 2>/dev/null | tail -1)"
+    [[ -n "$j" ]] && { printf '\n'; _hdr "Journal"; printf '  %s\n' "$j"; }
+  fi
+  if [[ -d /var/cache/apt/archives ]]; then
+    printf '\n'; _hdr "Apt cache"
+    printf '  %s in /var/cache/apt/archives\n' \
+      "$(du -sh /var/cache/apt/archives 2>/dev/null | cut -f1)"
+  fi
+
+  if (( ! reclaim )); then
+    printf '\n'
+    _warn "Nothing was removed. To give back the reclaimable space above:"
+    _warn "    sudo $(basename "$0") disk --reclaim"
+    return 0
+  fi
+
+  printf '\n'; _hdr "Reclaiming"
+  _warn "  Named volumes are not touched: databases, backups and diagrams stay."
+  local out r
+  out="$(docker builder prune -af 2>&1 || true)"; r="$(_reclaimed "$out")"
+  _ok "  build cache — ${r:-nothing to clear}"
+  out="$(docker image prune -f 2>&1 || true)";   r="$(_reclaimed "$out")"
+  _ok "  dangling images — ${r:-none}"
+  if (( aggressive )); then
+    _warn "  --aggressive: dropping images nothing is using. They must be pulled"
+    _warn "  or rebuilt before the next build that needs them."
+    out="$(docker image prune -af 2>&1 || true)"; r="$(_reclaimed "$out")"
+    _ok "  unused images — ${r:-none}"
+  fi
+  if command -v journalctl >/dev/null 2>&1; then
+    journalctl --vacuum-size=200M >/dev/null 2>&1 && _ok "  journal trimmed to 200M"
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get clean >/dev/null 2>&1 && _ok "  apt cache emptied"
+  fi
+
+  local after freed need
+  after="$(_free_mb "$root")"
+  if [[ -n "$free" && -n "$after" ]]; then
+    freed=$(( after - free )); (( freed < 0 )) && freed=0
+    printf '\n'
+    _ok "Freed $(_gb "$freed") GB. $(_gb "$after") GB free on $root."
+    need=$(( _DISK_MIN_GB * 1024 ))
+    if (( after < need )); then
+      _warn "  Still under the ${_DISK_MIN_GB} GB a full build wants. Next:"
+      _warn "    sudo $(basename "$0") disk --reclaim --aggressive"
+      _warn "    or give that filesystem more room."
+    fi
+  fi
+}
+
 # Resolve through symlinks to the REAL script in the checkout — `install` puts a
 # `sysible_ctl` symlink on PATH, and first-run `up` must find the Controller
 # repo (this script lives at <controller-checkout>/deploy/sysible_ctl).
@@ -1420,6 +1588,11 @@ p_update() {
   # path an existing installation actually takes, every time -- never did, so
   # the same fault still cost three minutes and explained nothing.
   if ! _build_net_ready; then
+    _err "$(_p_pretty "$p"): refusing to build — see above. Nothing was changed."
+    return 1
+  fi
+  # And room to put it. Two seconds, before anything is touched.
+  if ! _build_disk_ready; then
     _err "$(_p_pretty "$p"): refusing to build — see above. Nothing was changed."
     return 1
   fi
@@ -3437,6 +3610,14 @@ ${BOLD}COMMANDS${RESET}
               it (new agent bundles, SLEP, this host's own agent). Add
               ${BOLD}--fix${RESET} to reissue it and re-pin all three. Takes no product.
               Run this first when hosts enrol and never register.
+  ${CYAN}disk${RESET}      Show what is filling this host's disk and what can be given back,
+              then give it back with ${BOLD}--reclaim${RESET}: build cache, dangling images, old
+              journals, the apt cache. ${BOLD}--aggressive${RESET} also drops images nothing is
+              using. Named volumes are NEVER touched, so databases, backups and
+              saved diagrams stay. Takes no product. A build that cannot fit on
+              the disk is now refused before it starts rather than failing
+              three minutes in as something else; set ${BOLD}SYSIBLE_AUTO_RECLAIM=1${RESET} and
+              a tight build clears the safe caches for itself and carries on.
 
 ${BOLD}EXAMPLES — running things${RESET}
   $me start                         # bring up EVERY product
@@ -3602,6 +3783,11 @@ main() {
       # takes no product name and never goes through target parsing.
       shift || true
       cmd_certs "$@"; return 0 ;;
+    disk)
+      # Host-level, like `certs`: it is about the machine, not a product, so it
+      # takes no product name and never goes through target parsing.
+      shift || true
+      cmd_disk "$@"; return 0 ;;
     first-run|firstrun|first_run)
       # Everything after the verb is passed through to the installer (e.g. --integrated
       # is already implied; --help belongs to install.sh from here on).

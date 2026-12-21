@@ -1931,6 +1931,53 @@ def host_posture(host_id: str, user: str = Depends(require_login)):
     return result
 
 
+def _agent_id_for(host_id: str):
+    """The AGENT id behind a console host id, or None if there isn't one.
+
+    The host page is opened with whatever id the host list carries: for an agent
+    host that is already the agent id, for a merged host (same machine known both
+    ways) it is the merged entry's, whose agent id hangs off `agent_entry`. Pure
+    SSH hosts have no agent and therefore no heartbeat and no history — None says
+    so, and the caller answers "no history" rather than an empty chart that looks
+    like an idle host."""
+    try:
+        entries = dispatch.list_merged_hosts(agent_only=False)
+    except Exception as e:
+        raise _bad_gateway(e)
+    entry = next((e for e in entries if str(e.get("id")) == str(host_id)), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+    if entry.get("kind") == "agent":
+        return entry["id"]
+    if entry.get("kind") == "merged":
+        return (entry.get("agent_entry") or {}).get("id")
+    return None
+
+
+@app.get("/api/host-metrics/{host_id}")
+def host_metrics(host_id: str, window: float = 0.0, user: str = Depends(require_login)):
+    """One host's CPU / memory / load / disk history, for the charts on its page.
+
+    Read-only and behind require_login (not a write role): this is the same class
+    of information as the posture drill-down beside it, and an auditor who can see
+    a host's health readings can see how they got there.
+
+    Serves the controller's answer through unchanged, plus `agent` — false when
+    this host has no agent at all, which is the difference between "nothing has
+    been recorded for this host" and "this host cannot record anything", and is
+    the difference between an empty chart and a sentence explaining why."""
+    import time as _t
+    aid = _agent_id_for(host_id)
+    if not aid:
+        return {"host_id": host_id, "agent": False, "samples": [], "now": _t.time()}
+    try:
+        data = api.get_metrics_timeseries(aid, window=window) or {}
+    except Exception as e:
+        raise _bad_gateway(e)
+    data["agent"] = True
+    return data
+
+
 # ----------------------------------------------------------------------
 # Fleet patch/update status (read-only sweep, same shape as posture)
 # ----------------------------------------------------------------------
@@ -2345,7 +2392,12 @@ def _run_scheduled_job(job):
         # Tokenless (unattended root) + needs_sudo=False: no operator/become needed.
         # The creator is named in the description so the activity log still
         # attributes the (root) run to whoever set the schedule up.
-        r = _dispatch_one(e, cmd, "command", None, None, desc, needs_sudo=False)
+        # scheduled=True is what gets the run INTO that log: without it the
+        # tokenless SSH path wrote nothing at all and the agent path wrote an
+        # anonymous 'api-key' row, so a nightly fleet patch was invisible in
+        # the feed and the only record was the schedule's own "last run" field.
+        r = _dispatch_one(e, cmd, "command", None, None, desc, needs_sudo=False,
+                          scheduled=True)
         if r.get("ok") or r.get("code") == 0 or (action == "reboot" and not r.get("error")):
             ok += 1
             continue
@@ -2384,31 +2436,68 @@ def _run_scheduled_job(job):
     return status, detail + _unresolved
 
 
+def _log_schedule_run(job, status, detail):
+    """Write ONE activity row summarising a scheduled run, alongside the per-host
+    rows the dispatch itself produced.
+
+    Asked for as "I don't see the scheduled actions in the logs". The per-host
+    rows say what ran where; this row says that the SCHEDULE fired and how it
+    went — "Nightly patching · 9/10 host(s) succeeded · 1 offline: prod3" — which
+    is the line an operator is actually looking for when they want to know
+    whether last night's patching happened. Best-effort: a schedule that ran must
+    never be reported as failed because the controller could not be told about it.
+    """
+    name = (job.get("name") or schedules.ACTIONS.get(job.get("action"), job.get("action"))
+            or "schedule")
+    desc = f"Scheduled: {name} · {status} · {detail}"
+    try:
+        _with_token(None, lambda: api.log_action("", desc, scheduled=True))
+    except Exception as e:
+        _log.warning("could not record scheduled run %s in the activity log: %s",
+                     job.get("id"), e)
+
+
 _SCHED_STARTED = False
+
+
+def _run_due_jobs():
+    """One pass of the scheduler: run everything that is due and record it.
+
+    Split out of the loop below so the sequence — advance, run, record the run,
+    record the ACTIVITY row — can be tested. An infinite `while True` cannot be,
+    and the activity row is the part an operator reads, so leaving it untestable
+    is how it would quietly stop being written again."""
+    ran = 0
+    for job in schedules.due_jobs():
+        # Advance + persist next_run BEFORE running. If the advance can't
+        # be recorded, skip the run — otherwise a persistent save failure
+        # leaves next_run in the past and the job re-fires every 30s
+        # (a fleet-wide dispatch storm).
+        try:
+            if not schedules.advance_next_run(job["id"]):
+                continue
+        except Exception:
+            continue
+        try:
+            st, detail = _run_scheduled_job(job)
+        except Exception as e:  # never let one job kill the loop
+            st, detail = "error", str(e)
+        try:
+            schedules.record_run(job["id"], st, detail)
+        except Exception:
+            pass
+        # ... and into the activity feed, which is where an operator looks to
+        # find out whether last night's patching happened.
+        _log_schedule_run(job, st, detail)
+        ran += 1
+    return ran
 
 
 def _scheduler_loop():
     import time as _t
     while True:
         try:
-            for job in schedules.due_jobs():
-                # Advance + persist next_run BEFORE running. If the advance can't
-                # be recorded, skip the run — otherwise a persistent save failure
-                # leaves next_run in the past and the job re-fires every 30s
-                # (a fleet-wide dispatch storm).
-                try:
-                    if not schedules.advance_next_run(job["id"]):
-                        continue
-                except Exception:
-                    continue
-                try:
-                    st, detail = _run_scheduled_job(job)
-                except Exception as e:  # never let one job kill the loop
-                    st, detail = "error", str(e)
-                try:
-                    schedules.record_run(job["id"], st, detail)
-                except Exception:
-                    pass
+            _run_due_jobs()
         except Exception:
             pass
         _t.sleep(30)
@@ -3515,19 +3604,297 @@ def host_baseline_install_salt(host_id: str, request: Request,
         entry = entries.get(host_id)
         if not entry:
             raise HTTPException(status_code=404, detail=f"No host {host_id!r}.")
-        from client import api as client_api
-        # Installing a package needs root and can take a while on a cold
-        # metadata cache, so this gets a longer run budget than a state apply.
-        r = _dispatch_one(entry, client_api.cmd_install_salt(), "command", None,
-                          _session_token(request), "Baseline: install Salt",
-                          needs_sudo=True, want_root=True, exec_timeout=900,
-                          poll_timeout=900)
-        out = ((r.get("stdout") or "") + (r.get("stderr") or "")).strip()
-        ok = (r.get("code") == 0)
-        return {"ok": ok, "detail": out[-2000:] or
-                ("Salt installed." if ok else "The install produced no output.")}
+        return _install_salt_on(entry, user, _session_token(request))
 
     return _wrap(lambda: _as_admin(request, _go))
+
+
+def _install_salt_on(entry, user, token) -> dict:
+    """Put Salt on ONE host. {"ok", "detail"}; never raises.
+
+    One function so the single-host button and the fleet-wide prepare run
+    exactly the same install — two copies would eventually be two behaviours,
+    and the one that is used less would be the one that rots.
+    """
+    from client import api as client_api
+    become = _stored_sudo(entry, user)
+    blocker = _sudo_blocker(entry, user, become)
+    if blocker:
+        # Installing a package needs root. Refusing here, by name, beats
+        # dispatching something sudo will bounce and calling the result
+        # "the install produced no output".
+        return {"ok": False, "detail": blocker}
+    try:
+        # Installing a package needs root and can take a while on a cold
+        # metadata cache, so this gets a longer run budget than a state apply.
+        r = _dispatch_one(entry, client_api.cmd_install_salt(), "command", become,
+                          token, "Baseline: install Salt",
+                          needs_sudo=True, want_root=True, exec_timeout=900,
+                          poll_timeout=900)
+    except Exception as e:                  # noqa: BLE001 - one host must not sink the batch
+        return {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+    out = ((r.get("stdout") or "") + (r.get("stderr") or "")).strip()
+    ok = (r.get("code") == 0)
+    if not ok and r.get("error"):
+        # The reason, not "no output" — the same fault this whole path had.
+        out = (out + "\n" if out else "") + r["error"]
+    return {"ok": ok, "detail": out[-2000:] or
+            ("Salt installed." if ok else "The install produced no output.")}
+
+
+def _current_trust_pem() -> str:
+    """The trust anchor this Controller hands out, as PEM text.
+
+    THE SAME BYTES /api/trust-certificate serves, fetched the same way. The
+    alternative — reading a file off this container's disk — would be reading a
+    different thing: the console is a BFF and the certificate lives with the
+    backend, so a path here would be either wrong or a second source of truth
+    for what the fleet is supposed to trust. Distributing anything but exactly
+    what the Controller presents is how a fleet ends up trusting a certificate
+    the Controller does not use.
+
+    Returns "" when there is no certificate yet, rather than raising: that is a
+    state the caller has to report, not an error.
+    """
+    tmpdir = Path(tempfile.mkdtemp(prefix="sysible-trust-push-"))
+    dest = tmpdir / "trust.crt"
+    try:
+        api.download_trust_certificate(str(dest))
+        return dest.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception as e:                  # noqa: BLE001
+        _log.warning("trust-certificate fetch for distribution failed: %s", e)
+        return ""
+    finally:
+        try:
+            dest.unlink(missing_ok=True); tmpdir.rmdir()
+        except Exception:
+            pass
+
+
+def _trust_fingerprint(pem: str) -> str:
+    """The SHA-256 of the certificate being pushed, so the console can show the
+    operator that what landed is what Settings says is current."""
+    try:
+        import base64 as _b64
+        import hashlib as _hl
+        body = "".join(l for l in (pem or "").splitlines()
+                       if l and not l.startswith("-----"))
+        der = _b64.b64decode(body, validate=False)
+        d = _hl.sha256(der).hexdigest().upper()
+        return ":".join(d[i:i + 2] for i in range(0, len(d), 2))
+    except Exception:                       # noqa: BLE001 - a label, never a failure
+        return ""
+
+
+def _push_trust_to(entry, user, token, pem) -> dict:
+    """Put the trust anchor on ONE host. {"ok", "detail"}; never raises."""
+    from client import api as client_api
+    become = _stored_sudo(entry, user)
+    blocker = _sudo_blocker(entry, user, become)
+    if blocker:
+        return {"ok": False, "detail": blocker}
+    try:
+        cmd = client_api.cmd_install_trust_cert(pem)
+    except ValueError as e:
+        return {"ok": False, "detail": str(e)}
+    try:
+        r = _dispatch_one(entry, cmd, "command", become, token,
+                          "Install trust certificate",
+                          needs_sudo=True, want_root=True,
+                          exec_timeout=120, poll_timeout=120)
+    except Exception as e:                  # noqa: BLE001 - one host must not sink the batch
+        return {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+    out = ((r.get("stdout") or "") + (r.get("stderr") or "")).strip()
+    ok = (r.get("code") == 0)
+    if not ok and r.get("error"):
+        out = (out + "\n" if out else "") + r["error"]
+    return {"ok": ok, "detail": out[-2000:] or
+            ("Installed." if ok else "The install produced no output.")}
+
+
+class TrustDistributeRequest(BaseModel):
+    """Which hosts to push to. Empty means every host the Controller knows."""
+    hosts: list[str] = []
+
+
+@app.post("/api/trust-certificate/distribute")
+def trust_certificate_distribute(body: TrustDistributeRequest, request: Request,
+                                 user: str = Depends(require_superuser_session)):
+    """Push this Controller's trust anchor to the fleet.
+
+    Asked for as "There should be a 1 click option to push the trust cert to
+    all the hosts. The hosts have a username and password stored for sudo."
+
+    Settings' TLS section offered Download and nothing else, under its own red
+    warning: "Enrolled agents pin the current certificate. After replacing it,
+    download the Trust Certificate and redistribute it to every host, then
+    restart the controller — otherwise agents will fail to connect until they
+    have the new bundle." That is a product telling an operator to do by hand
+    the one thing it is in the best position to do itself, at the exact moment
+    the fleet has stopped talking to it.
+
+    SUPERUSER, not operator. Replacing what a host trusts about this Controller
+    is a step above running a command on it: get it wrong and the agent can no
+    longer verify the Controller, which is also the channel you would use to
+    put it right.
+
+    Per-host results, always. "14 of 16" cannot say which two still trust the
+    old certificate, and those two are the whole point.
+    """
+    pem = _current_trust_pem()
+    if not pem:
+        raise HTTPException(
+            status_code=409,
+            detail="This Controller has no certificate on disk yet, so there is "
+                   "nothing to distribute.")
+
+    def _go():
+        entries = {e["id"]: e for e in dispatch.list_merged_hosts(agent_only=False)}
+        want = [h for h in (body.hosts or []) if h]
+        unknown = [h for h in want if h not in entries]
+        targets = ([entries[h] for h in want if h in entries] if want
+                   else list(entries.values()))
+        if not targets:
+            raise HTTPException(
+                status_code=404,
+                detail=("None of those hosts are enrolled." if want
+                        else "The Controller has no hosts enrolled."))
+        token = _session_token(request)
+        import concurrent.futures as _fut
+        results = {}
+        with _fut.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            futures = {pool.submit(_push_trust_to, e, user, token, pem): e
+                       for e in targets}
+            for fut in _fut.as_completed(futures):
+                e = futures[fut]
+                try:
+                    results[e["id"]] = fut.result()
+                except Exception as ex:     # noqa: BLE001
+                    results[e["id"]] = {"ok": False,
+                                        "detail": f"{type(ex).__name__}: {ex}"}
+        rows = [{"host_id": e["id"], "host": e.get("label") or e["id"],
+                 **results.get(e["id"], {"ok": False, "detail": "no result"})}
+                for e in targets]
+        rows += [{"host_id": h, "host": h, "ok": False,
+                  "detail": "the Controller does not know this host"} for h in unknown]
+        done = sum(1 for r in rows if r["ok"])
+        return {"results": sorted(rows, key=lambda r: (r["ok"], r["host"])),
+                "pushed": done, "failed": len(rows) - done, "total": len(rows),
+                "fingerprint": _trust_fingerprint(pem)}
+
+    return _wrap(lambda: _as_admin(request, _go))
+
+
+class BaselinePrepareRequest(BaseModel):
+    """Which hosts to prepare. Empty means every host the Controller knows."""
+    hosts: list[str] = []
+
+
+@app.post("/api/baseline/prepare")
+def baseline_prepare(body: BaselinePrepareRequest, request: Request,
+                     user: str = Depends(require_operator)):
+    """Prepare hosts for Baseline: put Salt on each one.
+
+    Asked for as "Why are these hosts not prepared for baseline" and "There
+    should be an Enrollment button in baseline to get the hosts prepared", after
+    a state read "9 could not run" on nine hosts for one reason: Salt was on
+    none of them. Baseline evaluates every declared state with `salt-call
+    --local` ON THE HOST, so Salt is a hard prerequisite of every host it
+    manages — and the only cure in the product was a per-host button that
+    appeared AFTER a run had already failed on that host. Nine failures and nine
+    clicks to fix what is one decision.
+
+    BASELINE NAMES HOSTS, NOT A COMMAND, exactly as the single-host route does:
+    the command is built here from this Controller's own package-manager
+    cascade. Accepting a shell string from another service would make that
+    service a second root on every host in the fleet.
+
+    Per-host results, always — a count of successes cannot say WHICH host still
+    has no Salt, and that is the only thing worth knowing afterwards.
+    """
+    def _go():
+        entries = {e["id"]: e for e in dispatch.list_merged_hosts(agent_only=False)}
+        want = [h for h in (body.hosts or []) if h]
+        unknown = [h for h in want if h not in entries]
+        targets = ([entries[h] for h in want if h in entries] if want
+                   else list(entries.values()))
+        if not targets:
+            raise HTTPException(
+                status_code=404,
+                detail=("None of those hosts are enrolled." if want
+                        else "The Controller has no hosts enrolled."))
+        token = _session_token(request)
+        # In parallel, bounded: a cold package cache is minutes per host, and
+        # nine of those in series is a browser request nobody will wait out.
+        import concurrent.futures as _fut
+        results = {}
+        with _fut.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            futures = {pool.submit(_install_salt_on, e, user, token): e for e in targets}
+            for fut in _fut.as_completed(futures):
+                e = futures[fut]
+                try:
+                    results[e["id"]] = fut.result()
+                except Exception as ex:     # noqa: BLE001
+                    results[e["id"]] = {"ok": False,
+                                        "detail": f"{type(ex).__name__}: {ex}"}
+        rows = [{"host_id": e["id"], "host": e.get("label") or e["id"],
+                 **results.get(e["id"], {"ok": False, "detail": "no result"})}
+                for e in targets]
+        rows += [{"host_id": h, "host": h, "ok": False,
+                  "detail": "the Controller does not know this host"} for h in unknown]
+        done = sum(1 for r in rows if r["ok"])
+        return {"results": sorted(rows, key=lambda r: (r["ok"], r["host"])),
+                "prepared": done, "failed": len(rows) - done, "total": len(rows)}
+
+    return _wrap(lambda: _as_admin(request, _go))
+
+
+def _stored_sudo(entry, actor):
+    """The acting operator's stored sudo password for this host, or None.
+
+    NOT Baseline's, although Baseline is where the bug that produced it was
+    found. Anything in this file that has to become root on a managed host
+    resolves its password here — applying a state, installing Salt, and now
+    pushing the trust certificate.
+
+    Every dispatch in this file resolves one from the store — and Baseline's four
+    did not. They asked for needs_sudo=True and want_root=True while passing
+    become_password=None, so on any host marked "requires a sudo password"
+    run_on_entry refused BEFORE anything ran. That is what "9 done · 1s" with
+    every state reading "could not run" was: not a salt problem, not a host
+    problem, a dispatch refused at this end for want of a password nobody had
+    asked the store for.
+
+    Never raises: a store that cannot be read must cost the password, not the run
+    — the agent will then fail on the host with sudo's own message, which is a
+    true account of what happened.
+    """
+    try:
+        return sudo_store.resolve(actor or "", entry.get("label", "") or "")
+    except Exception:                       # noqa: BLE001 - see above
+        return None
+
+
+def _sudo_blocker(entry, actor, become):
+    """Why this host cannot be applied to at all, or "".
+
+    Said HERE, in words that fit the console the operator is actually looking at:
+    run_on_entry's own refusal is written for somebody already in the Controller,
+    and this run was started from Baseline.
+
+    THE LOCATION IS PART OF THE MESSAGE AND IT HAS TO BE RIGHT. The control is
+    at the FOOT OF THE LEFT SIDEBAR, under the signed-in user — not in a header
+    and not under Administration. Both of this repo's messages said "header",
+    which sends somebody to look at the one place it is not.
+    """
+    if become or not entry.get("requires_sudo_password"):
+        return ""
+    return (f"{entry.get('label') or 'this host'} is set to require a sudo "
+            f"password, and none is stored for "
+            f"{actor or 'the account that started this'} on the Sysible "
+            f"Controller. Open the Controller and use the \u201cSudo Password\u201d "
+            f"button at the foot of the left sidebar, under your name, then apply "
+            f"again.")
 
 
 def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Request):
@@ -3546,11 +3913,27 @@ def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Reques
     applied, failed, skipped = 0, 0, 0
     notes = []
     for e in targets:
+        become = _stored_sudo(e, actor)
         try:
             todo = baseline.desired(e["id"], environment=e.get("environment") or "",
                                     preview=preview)
         except baseline.BaselineUnavailable as exc:
             raise HTTPException(status_code=exc.status, detail=exc.reason)
+        blocker = _sudo_blocker(e, actor, become)
+        if todo and blocker:
+            # Report it against EVERY declared state rather than failing the run
+            # with one line at the top: Baseline shows a verdict per state, and a
+            # host whose states say nothing reads as a host nobody declared
+            # anything for — which is the opposite of what is wrong here.
+            for item in todo:
+                try:
+                    baseline.report(item["run_id"], f"[controller] {blocker}",
+                                    preview=preview)
+                except baseline.BaselineUnavailable:
+                    pass
+                failed += 1
+            notes.append(blocker)
+            continue
         if not todo:
             # NOT compliant — nothing was ever declared for it. Saying "ok" here
             # would report an unmanaged fleet as a successful run.
@@ -3559,9 +3942,24 @@ def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Reques
         for item in todo:
             desc = (f"Baseline {'preview' if preview else 'apply'}: "
                     f"{item['state']} v{item['version']}")
-            r = _dispatch_one(e, item["command"], "command", None, token, desc,
+            r = _dispatch_one(e, item["command"], "command", become, token, desc,
                               needs_sudo=True, want_root=True)
             out = (r.get("stdout") or "") + (r.get("stderr") or "")
+            # THE REASON WE NEVER RAN IT IS NOT "no output".
+            #
+            # _dispatch_one has three paths that hand back empty streams with
+            # the real cause in `error`: the dispatch raised, the agent channel
+            # refused, or the agent never answered ("timed out waiting for
+            # agent"). Only stdout and stderr were read here, so that cause was
+            # dropped on the floor and Baseline was posted an empty string --
+            # which it then described, accurately and uselessly, as "salt-call
+            # produced no output". Reported as nine hosts "done" in one second
+            # and nine states "could not run".
+            #
+            # A command that never started has not produced no output. It has a
+            # reason, and this is the only place that still has it.
+            if not out.strip() and r.get("error"):
+                out = f"[controller] {r['error']}"
             try:
                 res = baseline.report(item["run_id"], out, preview=preview)
             except baseline.BaselineUnavailable as exc:
@@ -3616,7 +4014,12 @@ def _carry_out_baseline_actions(entry, actions, token, actor, item=None,
         if kind not in baseline.KNOWN_ACTIONS:
             continue
         if kind == "command" and a.get("argument"):
-            _dispatch_one(entry, a["argument"], "command", None, token,
+            # become from the store, same as the apply itself: a rule that fires
+            # on a password-sudo host was being refused before it ran, and a rule
+            # the operator believes is protecting them, doing nothing, is the one
+            # failure this function already exists to make loud.
+            _dispatch_one(entry, a["argument"], "command",
+                          _stored_sudo(entry, actor), token,
                           f"Baseline rule '{a.get('rule')}': {a['argument']}"[:200],
                           needs_sudo=True, want_root=True)
         elif kind == "capture" and flashback.configured():
@@ -3661,7 +4064,8 @@ def _carry_out_baseline_actions(entry, actions, token, actor, item=None,
                              f"run and its reapply — nothing was run.")
                 continue
             t2 = again[0]
-            r2 = _dispatch_one(entry, t2["command"], "command", None, token,
+            r2 = _dispatch_one(entry, t2["command"], "command",
+                               _stored_sudo(entry, actor), token,
                                f"Baseline rule '{a.get('rule')}': reapply "
                                f"{item['state']} v{t2['version']}"[:200],
                                needs_sudo=True, want_root=True)
@@ -3748,9 +4152,118 @@ def _wrap(fn):
 # Live Activity & Logs
 # ----------------------------------------------------------------------
 @app.get("/api/activity")
-def activity(limit: int = 200, since_id: int = 0, request: Request = None, user: str = Depends(require_login)):
+def activity(limit: int = 200, since_id: int = 0, source: str = "", before_id: int = 0,
+             request: Request = None, user: str = Depends(require_login)):
+    """The activity feed. `source` ('user' | 'api' | 'automation' | 'schedule',
+    or several comma-separated) is forwarded to the controller, which applies it
+    in SQL BEFORE the limit — the console used to fetch the newest 200 rows of
+    everything and narrow them in the browser, which on any real fleet meant the
+    sweeps filled the window and the feed looked like it only held today."""
     # /activity-log is superuser-gated on the controller — pass the admin token.
-    return _wrap(lambda: _as_admin(request, lambda: {"activity": api.get_activity_log(limit=limit, since_id=since_id)}))
+    return _wrap(lambda: _as_admin(request, lambda: {"activity": api.get_activity_log(
+        limit=limit, since_id=since_id, source=source, before_id=before_id)}))
+
+
+# ----------------------------------------------------------------------
+# Reports — daily / monthly / yearly
+# ----------------------------------------------------------------------
+# Asked for as "there should be some kind of exportable daily monthly and yearly
+# report on all hosts, patching, scheduled events etc".
+#
+# Read-only and auditor-visible, like the activity feed it is mostly built from.
+# It never KICKS a sweep: a report is a read, and a monthly report that fanned
+# out a patch scan to the whole fleet would be a very expensive way to look at
+# last month. It reports the last sweep it has, with the sweep's age attached.
+from webgui import reports as _reports  # noqa: E402
+
+
+def _report_payload(request, user, period, date, tz, source):
+    from fastapi import HTTPException as _HTTPException
+    try:
+        start, end, label = _reports.period_bounds(period, date, tz)
+    except ValueError as e:
+        raise _HTTPException(status_code=400, detail=str(e))
+
+    # The fleet inventory, exactly as every other screen sees it.
+    try:
+        fleet = hosts(user=user).get("hosts") or []
+    except Exception:                      # noqa: BLE001 - a report must still render
+        fleet = []
+
+    # The last patch sweep, from the cache. Never a fresh fan-out.
+    with _UPDATES_LOCK:
+        pending = list(_UPDATES_CACHE.get("hosts") or [])
+        pending_ts = _UPDATES_CACHE.get("ts") or 0
+
+    try:
+        jobs = schedules.list_jobs()
+    except Exception:                      # noqa: BLE001
+        jobs = []
+
+    rows = _as_admin(request, lambda: api.get_activity_between(start, end, source=source))
+
+    version = ""
+    try:
+        version = (api.get_version() or {}).get("version") or ""
+    except Exception:                      # noqa: BLE001 - cosmetic
+        version = ""
+
+    return _reports.build(period, start, end, label, hosts=fleet, updates=pending,
+                          schedules=jobs, activity=rows, tz=tz,
+                          updates_ts=pending_ts or None,
+                          updates_cached=bool(pending_ts),
+                          generated_by=user or "", controller_version=version)
+
+
+@app.get("/api/reports")
+def report(period: str = "day", date: str = "", tz: str = "", source: str = "",
+           request: Request = None, user: str = Depends(require_login)):
+    """One reporting period's report as JSON. `period` is day | month | year,
+    `date` anchors it (YYYY-MM-DD / YYYY-MM / YYYY; omitted means the period
+    containing now), and `tz` is the IANA zone the period's boundaries are
+    measured in — 'today' is not the same day for the operator and for a
+    container running UTC."""
+    return _wrap(lambda: _report_payload(request, user, period, date, tz, source))
+
+
+@app.get("/api/reports.csv")
+def report_csv(period: str = "day", date: str = "", tz: str = "", source: str = "",
+               request: Request = None, user: str = Depends(require_login)):
+    """The same report as one CSV, every section under its own banner row."""
+    data = _report_payload(request, user, period, date, tz, source)
+    body = _reports.to_csv(data)
+    name = _reports.filename(data, "csv")
+    return Response(content=body, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/activity/summary")
+def activity_summary(request: Request = None, user: str = Depends(require_login)):
+    """Per-source counts for the whole retained log, so the console's filter
+    chips count the table rather than the page the browser happens to hold."""
+    return _wrap(lambda: _as_admin(request, api.get_activity_summary))
+
+
+@app.get("/api/log-forwarding")
+def log_forwarding(request: Request = None,
+                   user: str = Depends(require_superuser_session)):
+    """Syslog offload settings and state. Superuser-only on BOTH sides: the
+    controller route carries require_superuser, and this session gate stops a
+    sysadmin driving it through the console's own API."""
+    return _wrap(lambda: _as_admin(request, api.get_log_forwarding))
+
+
+@app.post("/api/log-forwarding")
+def set_log_forwarding(body: dict, request: Request = None,
+                       user: str = Depends(require_superuser_session)):
+    return _wrap(lambda: _as_admin(request, lambda: api.set_log_forwarding(body)))
+
+
+@app.post("/api/log-forwarding/test")
+def test_log_forwarding(body: dict, request: Request = None,
+                        user: str = Depends(require_superuser_session)):
+    """Send one test message to the collector in `body`, saving nothing."""
+    return _wrap(lambda: _as_admin(request, lambda: api.test_log_forwarding(body)))
 
 
 @app.get("/api/controller-log")
@@ -5071,7 +5584,7 @@ def _host_bounded(command, secs):
 
 def _dispatch_one(entry, command, kind, become_password=None, token=None, description=None,
                   needs_sudo=True, log=True, poll_timeout=None, exec_timeout=None,
-                  want_root=False):
+                  want_root=False, scheduled=False):
     """Run one command on one host and return a normalized result,
     polling agent tasks to completion (bounded) so the response is
     synchronous from the browser's point of view.
@@ -5090,7 +5603,12 @@ def _dispatch_one(entry, command, kind, become_password=None, token=None, descri
     controller can derive the run-as user (runuser -u <admin>) and attribute
     the activity feed; `description` is the human label recorded in that feed.
     The subsequent agent-result polling does not need the token, so it isn't
-    held during the (bounded) poll loop."""
+    held during the (bounded) poll loop.
+
+    `scheduled` marks an unattended run the scheduler started. It has no token
+    to attribute — nobody is logged in at 02:00 — so without this the controller
+    recorded the run as a nameless key-only call (agent hosts) or wrote no
+    activity row whatsoever (SSH hosts)."""
     label = entry["label"]
     env = entry.get("environment") or "Unassigned"
     poll_timeout, exec_timeout = _reconcile_timeouts(poll_timeout, exec_timeout)
@@ -5099,7 +5617,7 @@ def _dispatch_one(entry, command, kind, become_password=None, token=None, descri
     try:
         outcome = _with_token(token, lambda: dispatch.run_on_entry(
             entry, command, kind=kind, become_password=become_password, description=description,
-            needs_sudo=needs_sudo, log=log, want_root=want_root))
+            needs_sudo=needs_sudo, log=log, want_root=want_root, scheduled=scheduled))
     except Exception as e:
         return {"host": label, "environment": env, "ok": False, "error": str(e),
                 "stdout": "", "stderr": "", "code": None}

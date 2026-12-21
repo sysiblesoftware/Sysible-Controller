@@ -278,7 +278,7 @@ def _sudo_hint(entry):
 
 def run_on_entry(entry, command: str, kind: str = "command", description: str = None,
                  become_password: str = None, needs_sudo: bool = True, log: bool = True,
-                 want_root: bool = False):
+                 want_root: bool = False, scheduled: bool = False):
     """Run `command` on one merged-host entry (as produced by
     list_merged_hosts()). SSH executes synchronously over exec_remote()
     - the result is ready immediately. Agent dispatch is async - only a
@@ -291,6 +291,10 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
     `description` is the human label recorded in the controller's activity
     feed (e.g. "Set password for user-tester"); when omitted the controller
     falls back to a summary of the command itself.
+
+    `scheduled` marks an unattended run started by the controller's own
+    scheduler, so the activity row is attributed to 'schedule' rather than
+    landing as a nameless key-only call (SSH) or not being written at all.
     """
     entry = _underlying_entry(entry)
 
@@ -313,8 +317,8 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
         if not become_password:
             msg = (
                 f"'{entry.get('label', 'this host')}' is set to require a sudo password, "
-                "but you haven't stored yours yet. Click “Sudo Password” in the "
-                "dashboard header to set it, then try again."
+                "but you haven't stored yours yet. Use the “Sudo Password” button at the "
+                "foot of the left sidebar, under your name, then try again."
             )
             return {"sync": True, "stdout": "", "stderr": msg, "code": None, "error": msg}
 
@@ -325,7 +329,8 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
         # run-as user's shell is the default.
         try:
             result = exec_remote(entry["id"], command, description=description,
-                                 become_password=become_password, log=log)
+                                 become_password=become_password, log=log,
+                                 scheduled=scheduled)
             stderr = result.get("stderr", "")
             return {
                 "sync": True,
@@ -337,14 +342,22 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
         except Exception as e:
             return {"sync": True, "stdout": "", "stderr": "", "code": None, "error": str(e)}
 
+    queue_errors = {}
     task_ids = queue_command_on_hosts([entry["id"]], command, kind=kind,
                                       description=description, become_password=become_password,
-                                      log=log, want_root=want_root)
+                                      log=log, want_root=want_root, scheduled=scheduled,
+                                      errors=queue_errors)
     task_id = task_ids.get(entry["id"])
     return {
         "sync": False,
         "task_id": task_id,
-        "error": None if task_id is not None else "failed to queue task",
+        # The REASON, not "failed to queue task". That phrase told an operator
+        # nothing: whether their account was refused, their token had expired, the
+        # host was gone, or the controller was unreachable, they read the same six
+        # words. Baseline surfaces this verbatim as a host's "could not run" note,
+        # which is exactly where the cause is needed.
+        "error": None if task_id is not None
+                 else (queue_errors.get(entry["id"]) or "failed to queue task"),
     }
 
 

@@ -192,16 +192,21 @@ def test_the_accent_is_the_same_hue_in_both_themes():
 
 
 # ---- breakpoints -----------------------------------------------------------
-# Four, and four is the honest number: the tools grid runs 4 -> 3 -> 2 -> 1
-# columns, which needs three steps of its own, and the widest layout needs one
-# above those. It was eight -- 700, 720, 820, 900, 1040, 1180, 1300, 1400 --
-# with pairs twenty pixels apart. Those are not a system; they are one-off
-# patches, each added to fix one screen and each now a place where some other
-# screen reflows for no reason.
+# Five, and each one has a job. The tools grid runs 4 -> 3 -> 2 -> 1 columns,
+# which needs three steps of its own; the widest layout needs one above those;
+# and 560 is the PHONE step, where the shell stops being a sidebar beside a page
+# and becomes one column with the rail as a scrolling strip above it. That is a
+# different layout, not a narrower one, so it cannot share the 720 tablet step.
+#
+# It was eight -- 700, 720, 820, 900, 1040, 1180, 1300, 1400 -- with pairs twenty
+# pixels apart. Those are not a system; they are one-off patches, each added to
+# fix one screen and each now a place where some other screen reflows for no
+# reason. A width earns a place here by being a layout change with a reason
+# written next to it, and by clearing the separation rule below.
 #
 # var() does not work inside @media, so these cannot be tokens. This test is
 # the only thing holding the set together.
-_BREAKPOINTS = {720, 900, 1180, 1400}
+_BREAKPOINTS = {560, 720, 900, 1180, 1400}
 
 
 def test_the_breakpoints_are_the_declared_set():

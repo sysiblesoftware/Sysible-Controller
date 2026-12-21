@@ -1,14 +1,28 @@
-"""Fleet Performance + Network Topology removal (regression guard).
+"""What the Fleet Performance / Network Topology removal took, and kept.
 
-The Performance view (time-series charts + per-host snapshot drill-down) and the
-Topology map were removed, along with ONLY their exclusive plumbing: the
-/api/fleet-metrics and /api/host-snapshot console routes, the controller's
-/metrics/timeseries and /metrics/snapshot routes, and the metric_samples /
-host_snapshot tables. Everything the surviving dashboard fleet-health path uses
-(heartbeat `metrics` -> host_health -> /metrics/fleet-health -> /api/fleet-health)
-must keep working, host removal must still succeed on a fresh DB, and agents that
-predate the removal (still sending the perf-only `snapshot` field) must not be
-rejected.
+The removal took two console views and only their exclusive plumbing. Since
+then, part of that has come back and the rest has not, so this file guards the
+line between them — it used to assert that ALL of it was gone, which now fails
+on the part that returned.
+
+STILL GONE, and this file is what says so:
+  * the FLEET-WIDE Performance view and its /api/fleet-metrics console route.
+    The charts came back per host only: an operator asks "what has THIS host been
+    doing", and the dashboard's health tiles and donut already answer the
+    fleet-wide version of that question.
+  * the per-host SNAPSHOT drill-down — /api/host-snapshot/{id},
+    /metrics/snapshot/{id}, the `host_snapshot` table and the heartbeat's
+    perf-only `snapshot` field. That was top processes, per-core CPU and
+    per-mount detail as one blob, and nothing has asked for it back.
+  * Network Topology, which MOVED rather than returned: it is the Visualizer's
+    Fleet Topology view now, not the Controller's.
+
+CAME BACK, and is covered by test_a_host_shows_what_it_has_been_doing.py:
+  * `metric_samples`, written from the heartbeat, read by
+    /metrics/timeseries/{host_id} and /api/host-metrics/{host_id}.
+
+Agents that predate the removal are still out there and still attach `snapshot`;
+the controller must keep ignoring it rather than rejecting the heartbeat.
 """
 import sqlite3
 import time
@@ -32,6 +46,8 @@ def _table_names():
 
 class TestRemovedRoutes:
     def test_bff_fleet_metrics_is_gone(self, bff):
+        """The FLEET-wide series. Restoring the charts restored a per-host route
+        and deliberately not this one."""
         import webgui.server as srv
         _login_override(srv)
         try:
@@ -48,9 +64,18 @@ class TestRemovedRoutes:
         finally:
             srv.app.dependency_overrides.clear()
 
-    def test_controller_timeseries_and_snapshot_are_gone(self, controller):
-        assert controller.get("/metrics/timeseries", headers=key_headers()).status_code == 404
+    def test_controller_snapshot_is_gone(self, controller):
         assert controller.get("/metrics/snapshot/x", headers=key_headers()).status_code == 404
+
+    def test_the_fleet_wide_timeseries_route_is_still_gone(self, controller):
+        """/metrics/timeseries with no host id is the removed fleet-wide
+        endpoint. The restored one takes a host, so the bare path must still 404
+        — if it ever answers again, something has brought the fleet-wide sweep
+        back without anyone deciding to."""
+        assert controller.get("/metrics/timeseries",
+                              headers=key_headers()).status_code == 404
+        assert controller.get("/metrics/timeseries", headers=key_headers(),
+                              params={"window": 3600}).status_code == 404
 
 
 class TestSurvivingHealthPath:
@@ -71,15 +96,17 @@ class TestSurvivingHealthPath:
 
     def test_heartbeat_metrics_still_land_in_fleet_health(self, controller, agent):
         """A heartbeat carrying `metrics` (with health signals) must still be
-        persisted to host_health and served by GET /metrics/fleet-health; the
-        perf-only scalars an older agent still attaches are ignored, not stored."""
+        persisted to host_health and served by GET /metrics/fleet-health.
+
+        host_health is still the LATEST-reading row it always was: the restored
+        charts read a table of their own, and the perf-only scalars must not have
+        leaked into this one, where the dashboard would start grading on them."""
         host_id, secret = agent()
         r = controller.post("/agents/heartbeat", json={
             "host_id": host_id, "agent_secret": secret,
             "metrics": {"disk": 42, "mem": 55, "load1": 0.5, "cores": 4,
                         "failed": 1, "oom": 0, "uptime": 1000, "sysd": "degraded",
                         "mount": "/", "units": ["foo.service"],
-                        # perf-only keys from a pre-removal agent
                         "cpu": 12.5, "swap": 3, "net_rx": 1.0, "procs": 99},
         })
         assert r.status_code == 200, r.text
@@ -94,9 +121,10 @@ class TestSurvivingHealthPath:
         assert db.get_all_host_health()[host_id]["disk"] == 42
 
     def test_heartbeat_with_stray_snapshot_field_still_accepted(self, controller, agent):
-        """Agents that predate the removal keep POSTing `snapshot` until they are
-        updated; the controller must ignore it (no 422), and the health reading
-        alongside it must still be stored."""
+        """Agents that predate the removal keep POSTing `snapshot`, and always
+        will — the agent was deliberately left untouched by the removal, and by
+        the restoration, so that no host is flagged outdated. The controller must
+        ignore it (no 422), and the readings alongside it must still be stored."""
         host_id, secret = agent()
         r = controller.post("/agents/heartbeat", json={
             "host_id": host_id, "agent_secret": secret,
@@ -108,29 +136,29 @@ class TestSurvivingHealthPath:
 
 
 class TestDatabase:
-    def test_fresh_db_has_no_perf_tables_and_host_delete_works(self):
+    def test_fresh_db_has_no_snapshot_table_and_host_delete_works(self):
         names = _table_names()
-        assert "metric_samples" not in names and "host_snapshot" not in names
+        assert "host_snapshot" not in names
         assert "host_health" in names
+        # The series table is back; the drill-down blob is not.
+        assert "metric_samples" in names
         db.create_or_update_agent("h-del", "web1", "linux", "6.1", "online",
                                   time.time(), "s", "10.0.0.1")
         assert db.agent_exists("h-del")
         db.delete_agent("h-del")            # must not raise 'no such table'
         assert not db.agent_exists("h-del")
 
-    def test_init_db_drops_legacy_perf_tables(self):
-        """Upgraded databases carried frozen metric_samples/host_snapshot tables;
-        init_db drops them (idempotently) so nothing is left orphaned."""
+    def test_init_db_drops_the_legacy_snapshot_table(self):
+        """Upgraded databases carried a frozen host_snapshot table; init_db drops
+        it (idempotently) so nothing is left orphaned."""
         conn = sqlite3.connect(str(db.DB_PATH))
-        conn.execute("CREATE TABLE IF NOT EXISTS metric_samples (host_id TEXT, ts REAL)")
         conn.execute("CREATE TABLE IF NOT EXISTS host_snapshot "
                      "(host_id TEXT PRIMARY KEY, ts REAL, data TEXT)")
-        conn.execute("INSERT INTO metric_samples VALUES ('h', 1.0)")
         conn.commit()
         conn.close()
-        assert {"metric_samples", "host_snapshot"} <= _table_names()
+        assert "host_snapshot" in _table_names()
         db.init_db()
         db.init_db()                        # idempotent
         names = _table_names()
-        assert "metric_samples" not in names and "host_snapshot" not in names
+        assert "host_snapshot" not in names
         assert "agents" in names and "host_health" in names

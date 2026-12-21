@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api.js";
 import SuppressMenu from "../components/SuppressMenu.jsx";
 import PostureMetrics from "../components/PostureMetrics.jsx";
+import HostCharts from "../components/HostCharts.jsx";
 import { findSupp, describeSupp } from "../suppress.js";
 import { hypervisorBadge, hypervisorActionWarning, isHypervisor } from "../hypervisor.js";
 
@@ -678,6 +679,15 @@ export default function HostDetail({ hostId, label, onBack, onOpen, canAct = tru
       )}
 
       {label && <HostMetaPanel name={label} canAct={canAct} />}
+
+      {/* CPU / memory / load / disk over time. Above the posture grid and not
+          inside it: the grid's cards are a 340px column each, and these are the
+          same four readings the "Hardware" and "Filesystem" rows below state as
+          a single current value. Drawn from stored heartbeat samples, so it
+          costs no probe and renders whether or not the posture gather
+          succeeded — which is why it does not sit behind `posture`. */}
+      {hostId && <HostCharts hostId={hostId} label={label}
+                             cores={Number(((posture || {}).hw || {}).cores) || 0} />}
 
       {rebooting && (
         <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "9px 12px",

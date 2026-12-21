@@ -23,6 +23,10 @@ export default function Settings({ initialTab, sso }) {
     ["controller", "Controller"],
     ["enrollacl", "Enrollment Access"], ["tls", "TLS / Certificates"],
     ["license", "License"], ["audit", "Audit Log"],
+    // Where the audit trail GOES. Beside the audit log it offloads, and
+    // superuser-only on both sides — the BFF route carries
+    // require_superuser_session and the controller route require_superuser.
+    ["offload", "Log Offload"],
   ];
   const valid = new Set(TABS.map(([k]) => k));
   const first = TABS[0][0];
@@ -61,6 +65,7 @@ export default function Settings({ initialTab, sso }) {
       {tab === "tls" && <Tls />}
       {tab === "license" && <License />}
       {tab === "audit" && <Audit />}
+      {tab === "offload" && <LogOffload />}
     </div>
   );
 }
@@ -1425,12 +1430,75 @@ function MyAccount() {
   );
 }
 
+// What a trust-certificate push actually did, per host. Rendered where the
+// button is, not as a toast: the run is slow, the answer is long, and the only
+// part that matters is which hosts did NOT take it.
+function TrustPushReport({ r, onClose }) {
+  const rows = r.results || [];
+  const bad = rows.filter((x) => !x.ok);
+  return (
+    <div className="card" style={{ marginTop: 10, borderLeft: `3px solid var(--${bad.length ? "red" : "accent"})` }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <strong>Pushed to {r.pushed} of {r.total}</strong>
+        {bad.length > 0 && <span className="error-text">{bad.length} did not take it</span>}
+        <button className="btn sm ghost" style={{ marginLeft: "auto" }} onClick={onClose}>Dismiss</button>
+      </div>
+      {r.fingerprint &&
+        <div className="faint mono" style={{ fontSize: 11, marginTop: 6, wordBreak: "break-all" }}>
+          {r.fingerprint}
+        </div>}
+      {bad.length > 0 &&
+        <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          {bad.map((x) => {
+            const lines = String(x.detail || "").split("\n").filter((l) => l.trim());
+            const why = lines.length ? lines[lines.length - 1] : "no output";
+            return (
+              <div key={x.host_id}>
+                <span className="mono">{x.host}</span>
+                <div className="faint" style={{ fontSize: 12, lineHeight: 1.5 }}>{why}</div>
+                {lines.length > 1 &&
+                  <details style={{ marginTop: 4 }}>
+                    <summary className="faint" style={{ fontSize: 12, cursor: "pointer" }}>What the host said</summary>
+                    <pre className="log" style={{ marginTop: 6, maxHeight: 220, overflow: "auto" }}>{x.detail}</pre>
+                  </details>}
+              </div>
+            );
+          })}
+        </div>}
+      {bad.length === 0 &&
+        <div className="faint" style={{ fontSize: 12, marginTop: 6 }}>
+          Every host now trusts this certificate and its agent has been restarted.
+        </div>}
+    </div>
+  );
+}
+
 function Tls() {
   const [info, setInfo] = useState(null);
   const [cert, setCert] = useState(null); const [key, setKey] = useState(null); const [chain, setChain] = useState(null);
   const [err, setErr] = useErr(); const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
+  // The last push's per-host answer. "14 of 16" cannot say which two still
+  // trust the old certificate, and those two are the whole point.
+  const [push, setPush] = useState(null); const [pushing, setPushing] = useState(false);
   function load() { api.tlsInfo().then(setInfo).catch((e) => setErr(e.message)); }
   useEffect(() => { load(); }, []);
+
+  async function pushTrust() {
+    // Replacing what a host trusts about this controller is also the channel
+    // you would use to put it right, so it is asked for rather than assumed.
+    if (!window.confirm(
+      "Push this controller's trust certificate to every enrolled host?\n\n" +
+      "Each host gets the certificate written to /etc/sysible/controller.crt " +
+      "using the sudo password stored for your account, and its agent is " +
+      "restarted so it picks the new anchor up.\n\n" +
+      "A host whose certificate cannot be written keeps the one it has.")) return;
+    setPushing(true); setErr(""); setMsg(""); setPush(null);
+    try {
+      const r = await api.distributeTrustCert([]);
+      setPush(r);
+    } catch (e) { setErr(e.message); }
+    finally { setPushing(false); }
+  }
   async function install(e) {
     e.preventDefault();
     // Enrolled agents PIN the controller's current certificate. Replacing it and
@@ -1445,7 +1513,7 @@ function Tls() {
       "(e.g. re-run the agent bundle, or copy it to the pinned cert path), then restart " +
       "the controller.\n\nContinue?")) return;
     setBusy(true); setErr(""); setMsg("");
-    try { await api.installCertificate(cert, key, chain); setMsg("Certificate installed. Download the Trust Certificate above and redistribute it to every agent host, then restart the controller for it to take effect."); load(); }
+    try { await api.installCertificate(cert, key, chain); setMsg("Certificate installed. Use \u201cPush to all hosts\u201d above to give every host the new anchor, then restart the controller for it to take effect."); load(); }
     catch (e2) { setErr(e2.message); }
     finally { setBusy(false); }
   }
@@ -1477,15 +1545,24 @@ function Tls() {
               </>
             )}
         </div>
-        <a className="btn sm ghost" style={{ marginTop: 10 }} href={api.trustCertUrl()}>Download Trust Certificate</a>
+        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+          <a className="btn sm ghost" href={api.trustCertUrl()}>Download Trust Certificate</a>
+          {/* The thing the warning below used to tell the operator to do by
+              hand, at the exact moment the fleet has stopped talking to the
+              controller. One request, one dispatch per host, in parallel. */}
+          <button className="btn sm" onClick={pushTrust} disabled={pushing}>
+            {pushing ? <span className="spin" /> : "Push to all hosts"}
+          </button>
+        </div>
+        {push && <TrustPushReport r={push} onClose={() => setPush(null)} />}
       </div>
       <form className="card" onSubmit={install}>
         <strong>Install Custom Certificate</strong>
         <p className="faint" style={{ marginTop: 4 }}>Upload a certificate + private key (and optional chain) to replace the self-signed cert.</p>
         <div className="error-box" style={{ marginTop: 8 }} role="note">
-          ⚠ Enrolled agents pin the current certificate. After replacing it, download the
-          Trust Certificate and redistribute it to every host, then restart the controller —
-          otherwise agents will fail to connect until they have the new bundle.
+          ⚠ Enrolled agents pin the current certificate. After replacing it, use
+          <b> Push to all hosts</b> above to give every host the new anchor, then restart the
+          controller — otherwise agents will fail to connect until they have it.
         </div>
         <label className="field"><span>Certificate (.crt/.pem) *</span><input type="file" onChange={(e) => setCert(e.target.files[0] || null)} /></label>
         <label className="field"><span>Private key (.key) *</span><input type="file" onChange={(e) => setKey(e.target.files[0] || null)} /></label>
@@ -1648,6 +1725,233 @@ function Audit() {
         ))}
       </tbody>
     </table>
+    </div>
+  );
+}
+
+// Offload the activity log to a syslog server.
+//
+// Asked for as "I should also be able to offload those logs to a syslog server
+// or something". Nothing here sends inline with an operator's action: the
+// controller runs a forwarder that reads committed rows by id and keeps a
+// cursor, so a collector that is down delays the offload and never the work,
+// and never loses a row.
+//
+// Two things on this screen are deliberately blunt. A UDP send cannot fail, so
+// a successful test over UDP proves only that the kernel took the datagram —
+// the controller says so in its own words and they are shown verbatim rather
+// than replaced with a green tick. And switching the offload ON asks WHERE to
+// start, because the alternative is silently choosing between losing the
+// retained history and flooding a SIEM with months of it.
+const OFFLOAD_SOURCES = [
+  ["user", "People", "Actions an operator took."],
+  ["schedule", "Scheduled", "Unattended runs the scheduler started."],
+  ["api", "API", "Key-only calls with no operator identity."],
+  ["automation", "Automation", "The controller's own read-only sweeps."],
+];
+
+function LogOffload() {
+  const [cfg, setCfg] = useState(null);
+  const [state, setState] = useState(null);
+  const [err, setErr] = useErr();
+  const [msg, setMsg] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [startAt, setStartAt] = useState("now");
+  // Separate from `cfg`: an empty setting and a setting still arriving must not
+  // render the same way.
+  const [loaded, setLoaded] = useState(false);
+
+  const load = useCallback(() => {
+    api.logForwarding()
+      .then((d) => { setCfg(d.config || {}); setState(d); })
+      .catch((e) => setErr(e.message))
+      .finally(() => setLoaded(true));
+  }, [setErr]);
+  useEffect(load, [load]);
+
+  if (!loaded) return <div className="empty"><span className="spin" /> Loading…</div>;
+  if (err && !cfg) return <div className="error-box">{err}</div>;
+  if (!cfg) return <div className="empty">Log offload is not available on this controller.</div>;
+
+  const set = (k, v) => setCfg({ ...cfg, [k]: v });
+  const toggleSource = (k) => {
+    const have = new Set(cfg.sources || []);
+    if (have.has(k)) have.delete(k); else have.add(k);
+    set("sources", [...have]);
+  };
+  const body = () => ({ ...cfg, start_at: startAt });
+
+  async function save() {
+    setErr(""); setMsg(""); setSaving(true);
+    try {
+      await api.setLogForwarding(body());
+      setMsg("Saved.");
+      load();
+    } catch (e) { setErr(e.message); }
+    finally { setSaving(false); }
+  }
+
+  async function test() {
+    setErr(""); setMsg(""); setTesting(true);
+    try {
+      const r = await api.testLogForwarding({ ...cfg, start_at: "" });
+      // The controller's own words about what the send proves. NOT replaced
+      // with "Test succeeded": over UDP that would be a lie about delivery.
+      if (r && r.ok) setMsg(r.detail || "Sent.");
+      else setErr((r && r.error) || "The test did not send.");
+    } catch (e) { setErr(e.message); }
+    finally { setTesting(false); }
+  }
+
+  const tcpish = cfg.protocol === "tcp" || cfg.protocol === "tls";
+  return (
+    <div className="settings-cols">
+      <div className="panel">
+        <div className="section-title" style={{ marginTop: 0 }}>Syslog server</div>
+        <label className="checkrow">
+          <input type="checkbox" checked={!!cfg.enabled}
+                 onChange={(e) => set("enabled", e.target.checked)} />
+          <span>Forward the activity log to a syslog server</span>
+        </label>
+        <div className="form-row">
+          <label>
+            <span className="faint">Host</span>
+            <input value={cfg.host || ""} placeholder="siem.example.com"
+                   onChange={(e) => set("host", e.target.value)} />
+          </label>
+          <label style={{ maxWidth: 120 }}>
+            <span className="faint">Port</span>
+            <input type="number" min="1" max="65535" value={cfg.port ?? 514}
+                   onChange={(e) => set("port", Number(e.target.value))} />
+          </label>
+        </div>
+        <div className="form-row">
+          <label>
+            <span className="faint">Transport</span>
+            <select value={cfg.protocol || "udp"} onChange={(e) => set("protocol", e.target.value)}>
+              <option value="udp">UDP (514) — fire and forget</option>
+              <option value="tcp">TCP — delivery is acknowledged</option>
+              <option value="tls">TLS — acknowledged and encrypted</option>
+            </select>
+          </label>
+          <label>
+            <span className="faint">Format</span>
+            <select value={cfg.format || "rfc5424"} onChange={(e) => set("format", e.target.value)}>
+              <option value="rfc5424">RFC 5424 (structured — carries the row id)</option>
+              <option value="rfc3164">RFC 3164 (BSD — plain text only)</option>
+            </select>
+          </label>
+        </div>
+        {tcpish && (
+          <label>
+            <span className="faint">Framing</span>
+            <select value={cfg.framing || "octet-counted"}
+                    onChange={(e) => set("framing", e.target.value)}>
+              <option value="octet-counted">Octet counted (RFC 6587) — unambiguous</option>
+              <option value="newline">Newline delimited — what plain-text collectors expect</option>
+            </select>
+          </label>
+        )}
+        {cfg.protocol === "tls" && (
+          <>
+            <label className="checkrow">
+              <input type="checkbox" checked={cfg.verify_tls !== false}
+                     onChange={(e) => set("verify_tls", e.target.checked)} />
+              <span>Verify the collector's certificate</span>
+            </label>
+            {cfg.verify_tls === false && (
+              <div className="faint" style={{ fontSize: 12 }}>
+                The audit trail will be sent to whatever answers at that address,
+                unverified. Use a CA file instead where you can.
+              </div>
+            )}
+            <label>
+              <span className="faint">CA file on the controller (optional)</span>
+              <input value={cfg.ca_file || ""} placeholder="/etc/ssl/certs/siem-ca.pem"
+                     onChange={(e) => set("ca_file", e.target.value)} />
+            </label>
+          </>
+        )}
+        <div className="form-row">
+          <label>
+            <span className="faint">Application name</span>
+            <input value={cfg.app_name || ""} maxLength={48}
+                   onChange={(e) => set("app_name", e.target.value)} />
+          </label>
+          <label style={{ maxWidth: 140 }}>
+            <span className="faint">Facility</span>
+            <input type="number" min="0" max="23" value={cfg.facility ?? 13}
+                   onChange={(e) => set("facility", Number(e.target.value))} />
+          </label>
+        </div>
+
+        <div className="section-title">What to forward</div>
+        <div className="faint" style={{ fontSize: 12, marginBottom: 6 }}>
+          Nothing ticked means every class of caller. The controller's own
+          read-only sweeps run against every host on every dashboard load, so
+          most deployments want them left out.
+        </div>
+        {OFFLOAD_SOURCES.map(([k, label, help]) => (
+          <label className="checkrow" key={k} title={help}>
+            <input type="checkbox" checked={(cfg.sources || []).includes(k)}
+                   onChange={() => toggleSource(k)} />
+            <span>{label} <span className="faint">— {help}</span></span>
+          </label>
+        ))}
+
+        <div className="section-title">Start from</div>
+        <label>
+          <select value={startAt} onChange={(e) => setStartAt(e.target.value)}>
+            <option value="now">The next entry (leave the retained history behind)</option>
+            <option value="all">Everything still retained (may be a lot)</option>
+            <option value="">Where it left off (don't move the cursor)</option>
+          </select>
+        </label>
+
+        {err && <div className="error-box" style={{ marginTop: 10 }}>{err}</div>}
+        {msg && <div className="ok-box" style={{ marginTop: 10 }}>{msg}</div>}
+        <div className="spread" style={{ marginTop: 14 }}>
+          <button className="btn" onClick={save} disabled={saving}>
+            {saving ? "Saving…" : "Save"}
+          </button>
+          <button className="btn ghost" onClick={test} disabled={testing || !cfg.host}>
+            {testing ? "Sending…" : "Send a test message"}
+          </button>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="section-title" style={{ marginTop: 0 }}>Is anything leaving?</div>
+        {/* The numbers that answer it. "Sent 40000" alone says nothing; the
+            backlog is what tells an operator the offload is keeping up. */}
+        <div className="kv"><span className="faint">Forwarded so far</span>
+          <span>{state?.sent ?? 0}</span></div>
+        <div className="kv"><span className="faint">Waiting to be sent</span>
+          <span>{state?.behind ?? 0}</span></div>
+        <div className="kv"><span className="faint">Last sent</span>
+          <span>{state?.last_sent_at ? fmtDate(state.last_sent_at) : "never"}</span></div>
+        <div className="kv"><span className="faint">Cursor</span>
+          <span className="mono">{state?.cursor_id ?? 0} of {state?.newest_id ?? 0}</span></div>
+        {state?.last_error
+          ? <div className="error-box" style={{ marginTop: 10 }}>
+              <div><b>Last error</b> {state.last_error_at ? `· ${fmtDate(state.last_error_at)}` : ""}</div>
+              <div className="mono" style={{ fontSize: 12 }}>{state.last_error}</div>
+              <div className="faint" style={{ fontSize: 12, marginTop: 6 }}>
+                The entries it could not send are still queued — the cursor does
+                not move past a failure.
+              </div>
+            </div>
+          : <div className="faint" style={{ fontSize: 12, marginTop: 10 }}>
+              No send has failed.
+            </div>}
+        <button className="btn ghost sm" style={{ marginTop: 12 }} onClick={load}>Refresh</button>
+        <div className="faint" style={{ fontSize: 12, marginTop: 14 }}>
+          Retention here is by row count (SYSIBLE_ACTIVITY_LOG_MAX_ROWS, 500000 by
+          default). Once a collector owns the long-term copy you can set it to 0
+          and let the controller keep only what the console needs.
+        </div>
+      </div>
     </div>
   );
 }

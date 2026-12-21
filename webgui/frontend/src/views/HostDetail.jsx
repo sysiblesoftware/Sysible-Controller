@@ -703,8 +703,21 @@ export default function HostDetail({ hostId, label, onBack, onOpen, canAct = tru
                    : "No posture data."}
         </div>
       ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(340px, 1fr))",
-                      gap: 12, alignItems: "start" }}>
+        /* MASONRY, NOT A GRID. These ten cards have nothing to do with each
+           other and nothing in common but a width, yet a grid puts them in
+           ROWS — and a row is as tall as its tallest member. One card with two
+           expanded findings in it ("Why it matters", "How to fix", an action
+           row: five lines each) therefore left every short card beside it
+           followed by a column of dead space reaching down to the next row.
+           Reported as "the layout needs to be more together. Everything is
+           spaced out especially when there are alerts", which is exactly when
+           those cards grow.
+
+           `columns` has no rows to quantise into, so each card starts where
+           the one above it ended. The reading order becomes column-major,
+           which costs nothing here: no section follows from the one before
+           it. */
+        <div className="posture-masonry">
           {SECTIONS.map((s) => <SectionCard key={s.title} section={s} posture={posture} hyp={hyp}
                                             hostId={hostId} host={label} env={data && data.environment}
                                             boot={(posture.os || {}).boot_epoch} supps={supps} policy={policy}

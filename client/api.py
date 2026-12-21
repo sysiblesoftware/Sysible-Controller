@@ -640,6 +640,22 @@ def get_activity_between(start_ts: float, end_ts: float, source: str = "", limit
     return _request("GET", "/activity-log/range", params=params).get("entries", [])
 
 
+def get_log_forwarding():
+    """Where the activity log is offloaded to, plus whether anything is leaving
+    (cursor, backlog, last error). Superuser-only on the controller."""
+    return _request("GET", "/log-forwarding")
+
+
+def set_log_forwarding(body: dict):
+    return _request("POST", "/log-forwarding", json=body)
+
+
+def test_log_forwarding(body: dict):
+    """Send ONE message to the collector in `body` without saving it. The reply
+    says what the send actually proves — over UDP, very little."""
+    return _request("POST", "/log-forwarding/test", json=body, timeout=30)
+
+
 def get_controller_log(lines: int = 400):
     return _request("GET", "/controller-log", params={"lines": lines}).get("log", "")
 

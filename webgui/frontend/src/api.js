@@ -243,6 +243,10 @@ export const api = {
         + (date ? `&date=${encodeURIComponent(date)}` : "")
         + (tz ? `&tz=${encodeURIComponent(tz)}` : "")),
   controllerLog: (lines = 400) => req(`/api/controller-log?lines=${lines}`),
+  // Syslog offload — where the activity log is sent, and whether it is arriving.
+  logForwarding: () => req("/api/log-forwarding"),
+  setLogForwarding: (body) => req("/api/log-forwarding", { method: "POST", body }),
+  testLogForwarding: (body) => req("/api/log-forwarding/test", { method: "POST", body }),
   // Settings
   admins: () => req("/api/admins"),
   // Service accounts — named, revocable API identities. createServiceAccount

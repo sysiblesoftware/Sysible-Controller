@@ -27,6 +27,30 @@ def _validate_admin_name(v: str) -> str:
 _CTRL_ADDR_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._:-]*)?\Z")
 
 
+class SetLogForwardingRequest(BaseModel):
+    """Where to offload the activity log. Asked for as "I should also be able to
+    offload those logs to a syslog server or something".
+
+    `start_at` is what the cursor becomes when this is saved, and it is a
+    deliberate choice rather than a default: "now" (the newest retained row) or
+    0 for everything still retained. Picking silently would mean an operator
+    switching this on either loses the history or floods their SIEM with months
+    of it, and only finds out afterwards.
+    """
+    enabled: bool = False
+    host: str = ""
+    port: int = 514
+    protocol: str = "udp"          # udp | tcp | tls
+    format: str = "rfc5424"        # rfc5424 | rfc3164
+    framing: str = "octet-counted" # octet-counted | newline (TCP/TLS only)
+    app_name: str = "sysible-controller"
+    facility: int = 13             # RFC 5424 "log audit"
+    sources: list[str] = []        # empty = every class of caller
+    verify_tls: bool = True
+    ca_file: str = ""
+    start_at: str = ""             # "now" | "all" | "" (leave the cursor alone)
+
+
 class SetControllerConfigRequest(BaseModel):
     hostname: str = ""
     ip: str = ""

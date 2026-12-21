@@ -215,6 +215,19 @@ retained log, not of the page on screen, and **Load older entries** pages back
 through it. Retention is by row count (`SYSIBLE_ACTIVITY_LOG_MAX_ROWS`, default
 500000 — months of history); set it to `0` when an external SIEM owns retention.
 
+**Settings → Log Offload** forwards the activity log to a syslog server — UDP,
+TCP, or TCP with TLS, in RFC 5424 (which carries each row's id and chain hash, so
+a collector's copy can be reconciled against the Controller's own tamper-evident
+chain) or RFC 3164. Nothing sends inline with an operator's action: a background
+forwarder reads committed rows by id and keeps a cursor, so a collector that is
+down delays the offload and never the work, and the cursor never advances past a
+row that was not sent. Switching it on asks where to start — the next entry, or
+everything still retained. The panel reports the backlog and the last error,
+because an offload whose only evidence is at the far end cannot be debugged from
+here. Note that a UDP send cannot fail, so a successful test over UDP proves only
+that the kernel took the datagram; the Controller says so rather than showing a
+green tick.
+
 **Reports** builds one reporting period — a **day**, a **month** or a **year** —
 across the fleet, patching, scheduled events and activity, and exports it as
 **CSV**, **JSON**, or a **PDF** via the browser's own print dialog. The period's

@@ -789,6 +789,26 @@ def init_db():
     # than in the browser.
     cur.execute("CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_log (timestamp)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_activity_source_id ON activity_log (source, id)")
+    # -----------------------------------------------------
+    # Syslog offload. One row, like the other single-setting tables. The CURSOR
+    # lives here beside the config and not in a file, so it is in the same
+    # transaction domain as the log it tracks and survives whatever survives the
+    # database. `sent` and `last_error` are state an operator needs to answer
+    # "is anything actually leaving?" — a forwarder whose only evidence is at the
+    # far end cannot be debugged from here.
+    # -----------------------------------------------------
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS log_forwarding (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        config_json TEXT,
+        cursor_id INTEGER DEFAULT 0,
+        sent INTEGER DEFAULT 0,
+        last_sent_at REAL,
+        last_error TEXT,
+        last_error_at REAL
+    )
+    """)
+
     cur.execute("""
     CREATE TABLE IF NOT EXISTS audit_chain_head (
         chain TEXT PRIMARY KEY,
@@ -3014,6 +3034,120 @@ def activity_between(start_ts, end_ts, source=None, limit=0):
     rows = [dict(r) for r in cur.execute(sql, args)]
     conn.close()
     return rows
+
+
+def _forward_row():
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM log_forwarding WHERE id=1")
+    row = cur.fetchone()
+    if row is None:
+        cur.execute("INSERT OR IGNORE INTO log_forwarding (id, config_json) VALUES (1, NULL)")
+        conn.commit()
+        cur.execute("SELECT * FROM log_forwarding WHERE id=1")
+        row = cur.fetchone()
+    out = dict(row) if row else {}
+    conn.close()
+    return out
+
+
+def get_log_forwarding():
+    """{config, cursor_id, sent, last_sent_at, last_error, last_error_at}.
+
+    The config is returned RAW (as stored); callers normalize it through
+    backend.log_forward so there is one place that decides what a valid value is.
+    """
+    row = _forward_row()
+    cfg = {}
+    if row.get("config_json"):
+        try:
+            cfg = json.loads(row["config_json"])
+        except (TypeError, ValueError):
+            cfg = {}
+    return {"config": cfg if isinstance(cfg, dict) else {},
+            "cursor_id": row.get("cursor_id") or 0,
+            "sent": row.get("sent") or 0,
+            "last_sent_at": row.get("last_sent_at"),
+            "last_error": row.get("last_error") or "",
+            "last_error_at": row.get("last_error_at")}
+
+
+def set_log_forwarding(config: dict, start_at=None):
+    """Store the config. `start_at` sets the cursor — used when forwarding is
+    switched ON, so an operator chooses between 'from now' (the id of the newest
+    row) and 'everything retained' (0) instead of discovering which it did by
+    watching a SIEM fill up with months of history."""
+    _forward_row()           # make sure the row exists
+    conn = _connect()
+    cur = conn.cursor()
+    if start_at is None:
+        cur.execute("UPDATE log_forwarding SET config_json=? WHERE id=1",
+                    (json.dumps(config or {}),))
+    else:
+        cur.execute("UPDATE log_forwarding SET config_json=?, cursor_id=?, "
+                    "last_error='', last_error_at=NULL WHERE id=1",
+                    (json.dumps(config or {}), int(start_at)))
+    conn.commit()
+    conn.close()
+    return get_log_forwarding()
+
+
+def record_forward_progress(last_id: int, count: int):
+    """Advance the cursor to the last row the collector took, and clear the
+    error. Called only after a send returned, so a row is never skipped because
+    a send failed."""
+    conn = _connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE log_forwarding SET cursor_id=?, sent=COALESCE(sent,0)+?, "
+                "last_sent_at=?, last_error='', last_error_at=NULL WHERE id=1",
+                (int(last_id), int(count), time.time()))
+    conn.commit()
+    conn.close()
+
+
+def record_forward_error(message: str):
+    """Remember why nothing is leaving. The cursor is untouched: the rows that
+    did not go out are still owed."""
+    conn = _connect()
+    cur = conn.cursor()
+    cur.execute("UPDATE log_forwarding SET last_error=?, last_error_at=? WHERE id=1",
+                (str(message or "")[:500], time.time()))
+    conn.commit()
+    conn.close()
+
+
+def activity_since(cursor_id: int, limit: int = 500, source=None):
+    """Activity rows with id > cursor_id, OLDEST FIRST, including the chain hash.
+
+    Oldest-first and contiguous because this feeds the syslog forwarder, which
+    advances a cursor: the newest-N shape get_activity_log returns for the
+    console would silently skip everything between the cursor and the newest N
+    during a fleet-wide burst, and a skipped audit row is never coming back.
+    entry_hash rides along so a collector's copy can be reconciled against the
+    controller's own tamper-evident chain.
+    """
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    src_sql, src_args = _activity_where(source)
+    where = "id > ?" + (f" AND {src_sql}" if src_sql else "")
+    rows = [dict(r) for r in cur.execute(
+        "SELECT id, timestamp, username, host, description, command, "
+        "COALESCE(source, 'api') AS source, entry_hash "
+        f"FROM activity_log WHERE {where} ORDER BY id ASC LIMIT ?",
+        (int(cursor_id), *src_args, int(limit)))]
+    conn.close()
+    return rows
+
+
+def newest_activity_id():
+    """The id of the newest retained row, or 0. 'Start forwarding from now'."""
+    conn = _connect()
+    cur = conn.cursor()
+    row = cur.execute("SELECT MAX(id) FROM activity_log").fetchone()
+    conn.close()
+    return (row[0] if row and row[0] else 0)
 
 
 def get_administrator(username):

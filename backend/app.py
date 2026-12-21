@@ -106,6 +106,7 @@ from backend.models.environment_models import (
 )
 from backend.models.portal_models import (
     SetControllerConfigRequest,
+    SetLogForwardingRequest,
     SetLicenseKeyRequest,
     SetPortalCredentialsRequest,
     RemovePortalCredentialsRequest,
@@ -1497,6 +1498,14 @@ if _background_loops_enabled():
                      daemon=True).start()
 
 
+# The syslog offload. Its own module decides whether it has anything to do: with
+# no collector configured the thread costs one wait per poll interval, and
+# starting it unconditionally means enabling the feature does not need a restart.
+if _background_loops_enabled():
+    from backend import log_forward as _log_forward
+    _log_forward.start()
+
+
 def _sweep_become(now=None):
     now = now or time.time()
     with _PENDING_BECOME_LOCK:
@@ -2783,6 +2792,99 @@ def activity_log_range_route(start: float, end: float, source: str = "", limit: 
     return {"entries": activity_between(start_f, end_f, source=_checked_source(source),
                                         limit=_clamp_limit(limit, lo=0, hi=200000) if limit else 0),
             "start": start_f, "end": end_f}
+
+
+@app.get("/log-forwarding",
+         dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def get_log_forwarding_route():
+    """Where the activity log is being offloaded to, and whether anything is
+    actually leaving.
+
+    Superuser-only, not auditor-visible: this is where the audit trail GOES, and
+    changing it is a security decision. The state fields matter as much as the
+    config — a forwarder whose only evidence is at the far end cannot be debugged
+    from here, which is how an offload stays silently broken for a month."""
+    from backend import log_forward
+    from backend.db import get_log_forwarding, newest_activity_id
+    state = get_log_forwarding()
+    cfg = log_forward.normalize(state["config"])
+    newest = newest_activity_id()
+    return {
+        "config": cfg,
+        "cursor_id": state["cursor_id"],
+        "newest_id": newest,
+        # How many retained rows have not been forwarded yet. The number an
+        # operator wants: "sent 40000" says nothing on its own.
+        "behind": max(0, newest - (state["cursor_id"] or 0)),
+        "sent": state["sent"],
+        "last_sent_at": state["last_sent_at"],
+        "last_error": state["last_error"],
+        "last_error_at": state["last_error_at"],
+        "protocols": list(log_forward.PROTOCOLS),
+        "formats": list(log_forward.FORMATS),
+        "framings": list(log_forward.FRAMINGS),
+    }
+
+
+@app.post("/log-forwarding",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def set_log_forwarding_route(body: SetLogForwardingRequest,
+                             acting: str = Depends(acting_admin_name)):
+    """Save the offload settings. A config that cannot work is refused HERE,
+    naming what is wrong, rather than being stored and then failing on a
+    background thread nobody is watching."""
+    from backend import log_forward
+    from backend.db import set_log_forwarding, newest_activity_id
+    cfg = body.model_dump()
+    start = (cfg.pop("start_at", "") or "").strip().lower()
+    try:
+        cfg = log_forward.validate(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    start_at = None
+    if start == "now":
+        start_at = newest_activity_id()
+    elif start == "all":
+        start_at = 0
+    state = set_log_forwarding(cfg, start_at=start_at)
+    log_forward.wake()      # try the new address now, not after the backoff
+    log_admin_audit("log_forwarding_changed", acting,
+                    (f"syslog offload {'enabled' if cfg['enabled'] else 'disabled'}"
+                     + (f" -> {cfg['host']}:{cfg['port']}/{cfg['protocol']}"
+                        if cfg["host"] else "")))
+    return {"ok": True, "config": cfg, "cursor_id": state["cursor_id"]}
+
+
+@app.post("/log-forwarding/test",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def test_log_forwarding_route(body: SetLogForwardingRequest,
+                              acting: str = Depends(acting_admin_name)):
+    """Send ONE message to the configured collector and report what happened,
+    without saving anything.
+
+    The reply says what a success actually proves: over UDP there is no
+    acknowledgement, so a send to a wrong address succeeds, and "Test succeeded"
+    on a dead collector is exactly the false assurance that makes an audit trail
+    look fine until somebody needs it."""
+    import socket as _socket
+    from backend import log_forward
+    cfg = body.model_dump()
+    cfg.pop("start_at", None)
+    cfg["enabled"] = True            # a test is a test even while the feature is off
+    try:
+        cfg = log_forward.validate(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    who = acting or "(unknown)"
+    row = {"id": 0, "timestamp": time.time(), "username": who, "host": "",
+           "source": "user", "entry_hash": "",
+           "description": f"Syslog offload test from the Sysible Controller ({who})",
+           "command": ""}
+    try:
+        sent = log_forward.send_batch([row], cfg, _socket.gethostname())
+    except log_forward.ForwardError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True, "sent": sent, "detail": log_forward.describe_delivery(cfg, sent)}
 
 
 @app.get("/activity-log/verify",

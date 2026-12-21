@@ -3560,7 +3560,14 @@ def host_baseline_install_salt(host_id: str, request: Request,
         from client import api as client_api
         # Installing a package needs root and can take a while on a cold
         # metadata cache, so this gets a longer run budget than a state apply.
-        r = _dispatch_one(entry, client_api.cmd_install_salt(), "command", None,
+        become = _baseline_become(entry, user)
+        blocker = _baseline_sudo_blocker(entry, user, become)
+        if blocker:
+            # Installing a package needs root. Refusing here, by name, beats
+            # dispatching something that sudo will bounce and calling the result
+            # "the install produced no output".
+            return {"ok": False, "detail": blocker}
+        r = _dispatch_one(entry, client_api.cmd_install_salt(), "command", become,
                           _session_token(request), "Baseline: install Salt",
                           needs_sudo=True, want_root=True, exec_timeout=900,
                           poll_timeout=900)
@@ -3570,6 +3577,44 @@ def host_baseline_install_salt(host_id: str, request: Request,
                 ("Salt installed." if ok else "The install produced no output.")}
 
     return _wrap(lambda: _as_admin(request, _go))
+
+
+def _baseline_become(entry, actor):
+    """The acting operator's stored sudo password for this host, or None.
+
+    Every dispatch in this file resolves one from the store — and Baseline's four
+    did not. They asked for needs_sudo=True and want_root=True while passing
+    become_password=None, so on any host marked "requires a sudo password"
+    run_on_entry refused BEFORE anything ran. That is what "9 done · 1s" with
+    every state reading "could not run" was: not a salt problem, not a host
+    problem, a dispatch refused at this end for want of a password nobody had
+    asked the store for.
+
+    Never raises: a store that cannot be read must cost the password, not the run
+    — the agent will then fail on the host with sudo's own message, which is a
+    true account of what happened.
+    """
+    try:
+        return sudo_store.resolve(actor or "", entry.get("label", "") or "")
+    except Exception:                       # noqa: BLE001 - see above
+        return None
+
+
+def _baseline_sudo_blocker(entry, actor, become):
+    """Why this host cannot be applied to at all, or "".
+
+    Said HERE, in words that fit the console the operator is actually looking at.
+    run_on_entry's own refusal tells them to click a button in the Controller's
+    dashboard header, which is sound advice in the Controller and baffling in
+    Baseline, where this run was started.
+    """
+    if become or not entry.get("requires_sudo_password"):
+        return ""
+    return (f"{entry.get('label') or 'this host'} is set to require a sudo "
+            f"password, and none is stored for "
+            f"{actor or 'the account that started this'} on the Sysible "
+            f"Controller. Store it there — the \u201cSudo Password\u201d button in the "
+            f"Controller's header — and apply again.")
 
 
 def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Request):
@@ -3588,11 +3633,27 @@ def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Reques
     applied, failed, skipped = 0, 0, 0
     notes = []
     for e in targets:
+        become = _baseline_become(e, actor)
         try:
             todo = baseline.desired(e["id"], environment=e.get("environment") or "",
                                     preview=preview)
         except baseline.BaselineUnavailable as exc:
             raise HTTPException(status_code=exc.status, detail=exc.reason)
+        blocker = _baseline_sudo_blocker(e, actor, become)
+        if todo and blocker:
+            # Report it against EVERY declared state rather than failing the run
+            # with one line at the top: Baseline shows a verdict per state, and a
+            # host whose states say nothing reads as a host nobody declared
+            # anything for — which is the opposite of what is wrong here.
+            for item in todo:
+                try:
+                    baseline.report(item["run_id"], f"[controller] {blocker}",
+                                    preview=preview)
+                except baseline.BaselineUnavailable:
+                    pass
+                failed += 1
+            notes.append(blocker)
+            continue
         if not todo:
             # NOT compliant — nothing was ever declared for it. Saying "ok" here
             # would report an unmanaged fleet as a successful run.
@@ -3601,7 +3662,7 @@ def _run_baseline_cycle(host_id: str, preview: bool, actor: str, request: Reques
         for item in todo:
             desc = (f"Baseline {'preview' if preview else 'apply'}: "
                     f"{item['state']} v{item['version']}")
-            r = _dispatch_one(e, item["command"], "command", None, token, desc,
+            r = _dispatch_one(e, item["command"], "command", become, token, desc,
                               needs_sudo=True, want_root=True)
             out = (r.get("stdout") or "") + (r.get("stderr") or "")
             # THE REASON WE NEVER RAN IT IS NOT "no output".
@@ -3673,7 +3734,12 @@ def _carry_out_baseline_actions(entry, actions, token, actor, item=None,
         if kind not in baseline.KNOWN_ACTIONS:
             continue
         if kind == "command" and a.get("argument"):
-            _dispatch_one(entry, a["argument"], "command", None, token,
+            # become from the store, same as the apply itself: a rule that fires
+            # on a password-sudo host was being refused before it ran, and a rule
+            # the operator believes is protecting them, doing nothing, is the one
+            # failure this function already exists to make loud.
+            _dispatch_one(entry, a["argument"], "command",
+                          _baseline_become(entry, actor), token,
                           f"Baseline rule '{a.get('rule')}': {a['argument']}"[:200],
                           needs_sudo=True, want_root=True)
         elif kind == "capture" and flashback.configured():
@@ -3718,7 +3784,8 @@ def _carry_out_baseline_actions(entry, actions, token, actor, item=None,
                              f"run and its reapply — nothing was run.")
                 continue
             t2 = again[0]
-            r2 = _dispatch_one(entry, t2["command"], "command", None, token,
+            r2 = _dispatch_one(entry, t2["command"], "command",
+                               _baseline_become(entry, actor), token,
                                f"Baseline rule '{a.get('rule')}': reapply "
                                f"{item['state']} v{t2['version']}"[:200],
                                needs_sudo=True, want_root=True)
@@ -3895,6 +3962,28 @@ def activity_summary(request: Request = None, user: str = Depends(require_login)
     """Per-source counts for the whole retained log, so the console's filter
     chips count the table rather than the page the browser happens to hold."""
     return _wrap(lambda: _as_admin(request, api.get_activity_summary))
+
+
+@app.get("/api/log-forwarding")
+def log_forwarding(request: Request = None,
+                   user: str = Depends(require_superuser_session)):
+    """Syslog offload settings and state. Superuser-only on BOTH sides: the
+    controller route carries require_superuser, and this session gate stops a
+    sysadmin driving it through the console's own API."""
+    return _wrap(lambda: _as_admin(request, api.get_log_forwarding))
+
+
+@app.post("/api/log-forwarding")
+def set_log_forwarding(body: dict, request: Request = None,
+                       user: str = Depends(require_superuser_session)):
+    return _wrap(lambda: _as_admin(request, lambda: api.set_log_forwarding(body)))
+
+
+@app.post("/api/log-forwarding/test")
+def test_log_forwarding(body: dict, request: Request = None,
+                        user: str = Depends(require_superuser_session)):
+    """Send one test message to the collector in `body`, saving nothing."""
+    return _wrap(lambda: _as_admin(request, lambda: api.test_log_forwarding(body)))
 
 
 @app.get("/api/controller-log")

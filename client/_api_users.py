@@ -196,7 +196,7 @@ def poll_agent_download(host_id: str, task_id, save_path):
 def queue_command_on_hosts(host_ids, command: str, kind: str = "command",
                            description: str = None, become_password: str = None,
                            log: bool = True, want_root: bool = False,
-                           scheduled: bool = False):
+                           scheduled: bool = False, errors: dict = None):
     body_base = {"command": command, "kind": kind}
     # See TaskCreateRequest.scheduled — attributes the row to 'schedule' instead
     # of leaving a nightly fleet patch as a nameless 'api-key' call.
@@ -215,8 +215,19 @@ def queue_command_on_hosts(host_ids, command: str, kind: str = "command",
         try:
             result = _request("POST", f"/agents/{host_id}/tasks", json=body_base)
             task_ids[host_id] = result.get("task_id") if result else None
-        except Exception:
+            if task_ids[host_id] is None and errors is not None:
+                errors[host_id] = "the controller queued no task and gave no reason"
+        except Exception as e:
+            # KEEP THE REASON. This used to swallow every exception and return
+            # None, so a refused dispatch (403 for a read-only account, 401 on an
+            # expired token, 404 for a host the controller no longer knows, a TLS
+            # failure, a timeout) all arrived at the caller as the same bare
+            # None — which run_on_entry then reported as "failed to queue task".
+            # An operator reading that has been told nothing they can act on, and
+            # it is the one place that still had the cause.
             task_ids[host_id] = None
+            if errors is not None:
+                errors[host_id] = f"{type(e).__name__}: {e}"
     return task_ids
 
 

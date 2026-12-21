@@ -342,14 +342,22 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
         except Exception as e:
             return {"sync": True, "stdout": "", "stderr": "", "code": None, "error": str(e)}
 
+    queue_errors = {}
     task_ids = queue_command_on_hosts([entry["id"]], command, kind=kind,
                                       description=description, become_password=become_password,
-                                      log=log, want_root=want_root, scheduled=scheduled)
+                                      log=log, want_root=want_root, scheduled=scheduled,
+                                      errors=queue_errors)
     task_id = task_ids.get(entry["id"])
     return {
         "sync": False,
         "task_id": task_id,
-        "error": None if task_id is not None else "failed to queue task",
+        # The REASON, not "failed to queue task". That phrase told an operator
+        # nothing: whether their account was refused, their token had expired, the
+        # host was gone, or the controller was unreachable, they read the same six
+        # words. Baseline surfaces this verbatim as a host's "could not run" note,
+        # which is exactly where the cause is needed.
+        "error": None if task_id is not None
+                 else (queue_errors.get(entry["id"]) or "failed to queue task"),
     }
 
 

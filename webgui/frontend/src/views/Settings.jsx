@@ -23,6 +23,10 @@ export default function Settings({ initialTab, sso }) {
     ["controller", "Controller"],
     ["enrollacl", "Enrollment Access"], ["tls", "TLS / Certificates"],
     ["license", "License"], ["audit", "Audit Log"],
+    // Where the audit trail GOES. Beside the audit log it offloads, and
+    // superuser-only on both sides — the BFF route carries
+    // require_superuser_session and the controller route require_superuser.
+    ["offload", "Log Offload"],
   ];
   const valid = new Set(TABS.map(([k]) => k));
   const first = TABS[0][0];
@@ -61,6 +65,7 @@ export default function Settings({ initialTab, sso }) {
       {tab === "tls" && <Tls />}
       {tab === "license" && <License />}
       {tab === "audit" && <Audit />}
+      {tab === "offload" && <LogOffload />}
     </div>
   );
 }
@@ -1648,6 +1653,233 @@ function Audit() {
         ))}
       </tbody>
     </table>
+    </div>
+  );
+}
+
+// Offload the activity log to a syslog server.
+//
+// Asked for as "I should also be able to offload those logs to a syslog server
+// or something". Nothing here sends inline with an operator's action: the
+// controller runs a forwarder that reads committed rows by id and keeps a
+// cursor, so a collector that is down delays the offload and never the work,
+// and never loses a row.
+//
+// Two things on this screen are deliberately blunt. A UDP send cannot fail, so
+// a successful test over UDP proves only that the kernel took the datagram —
+// the controller says so in its own words and they are shown verbatim rather
+// than replaced with a green tick. And switching the offload ON asks WHERE to
+// start, because the alternative is silently choosing between losing the
+// retained history and flooding a SIEM with months of it.
+const OFFLOAD_SOURCES = [
+  ["user", "People", "Actions an operator took."],
+  ["schedule", "Scheduled", "Unattended runs the scheduler started."],
+  ["api", "API", "Key-only calls with no operator identity."],
+  ["automation", "Automation", "The controller's own read-only sweeps."],
+];
+
+function LogOffload() {
+  const [cfg, setCfg] = useState(null);
+  const [state, setState] = useState(null);
+  const [err, setErr] = useErr();
+  const [msg, setMsg] = useState("");
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [startAt, setStartAt] = useState("now");
+  // Separate from `cfg`: an empty setting and a setting still arriving must not
+  // render the same way.
+  const [loaded, setLoaded] = useState(false);
+
+  const load = useCallback(() => {
+    api.logForwarding()
+      .then((d) => { setCfg(d.config || {}); setState(d); })
+      .catch((e) => setErr(e.message))
+      .finally(() => setLoaded(true));
+  }, [setErr]);
+  useEffect(load, [load]);
+
+  if (!loaded) return <div className="empty"><span className="spin" /> Loading…</div>;
+  if (err && !cfg) return <div className="error-box">{err}</div>;
+  if (!cfg) return <div className="empty">Log offload is not available on this controller.</div>;
+
+  const set = (k, v) => setCfg({ ...cfg, [k]: v });
+  const toggleSource = (k) => {
+    const have = new Set(cfg.sources || []);
+    if (have.has(k)) have.delete(k); else have.add(k);
+    set("sources", [...have]);
+  };
+  const body = () => ({ ...cfg, start_at: startAt });
+
+  async function save() {
+    setErr(""); setMsg(""); setSaving(true);
+    try {
+      await api.setLogForwarding(body());
+      setMsg("Saved.");
+      load();
+    } catch (e) { setErr(e.message); }
+    finally { setSaving(false); }
+  }
+
+  async function test() {
+    setErr(""); setMsg(""); setTesting(true);
+    try {
+      const r = await api.testLogForwarding({ ...cfg, start_at: "" });
+      // The controller's own words about what the send proves. NOT replaced
+      // with "Test succeeded": over UDP that would be a lie about delivery.
+      if (r && r.ok) setMsg(r.detail || "Sent.");
+      else setErr((r && r.error) || "The test did not send.");
+    } catch (e) { setErr(e.message); }
+    finally { setTesting(false); }
+  }
+
+  const tcpish = cfg.protocol === "tcp" || cfg.protocol === "tls";
+  return (
+    <div className="settings-cols">
+      <div className="panel">
+        <div className="section-title" style={{ marginTop: 0 }}>Syslog server</div>
+        <label className="checkrow">
+          <input type="checkbox" checked={!!cfg.enabled}
+                 onChange={(e) => set("enabled", e.target.checked)} />
+          <span>Forward the activity log to a syslog server</span>
+        </label>
+        <div className="form-row">
+          <label>
+            <span className="faint">Host</span>
+            <input value={cfg.host || ""} placeholder="siem.example.com"
+                   onChange={(e) => set("host", e.target.value)} />
+          </label>
+          <label style={{ maxWidth: 120 }}>
+            <span className="faint">Port</span>
+            <input type="number" min="1" max="65535" value={cfg.port ?? 514}
+                   onChange={(e) => set("port", Number(e.target.value))} />
+          </label>
+        </div>
+        <div className="form-row">
+          <label>
+            <span className="faint">Transport</span>
+            <select value={cfg.protocol || "udp"} onChange={(e) => set("protocol", e.target.value)}>
+              <option value="udp">UDP (514) — fire and forget</option>
+              <option value="tcp">TCP — delivery is acknowledged</option>
+              <option value="tls">TLS — acknowledged and encrypted</option>
+            </select>
+          </label>
+          <label>
+            <span className="faint">Format</span>
+            <select value={cfg.format || "rfc5424"} onChange={(e) => set("format", e.target.value)}>
+              <option value="rfc5424">RFC 5424 (structured — carries the row id)</option>
+              <option value="rfc3164">RFC 3164 (BSD — plain text only)</option>
+            </select>
+          </label>
+        </div>
+        {tcpish && (
+          <label>
+            <span className="faint">Framing</span>
+            <select value={cfg.framing || "octet-counted"}
+                    onChange={(e) => set("framing", e.target.value)}>
+              <option value="octet-counted">Octet counted (RFC 6587) — unambiguous</option>
+              <option value="newline">Newline delimited — what plain-text collectors expect</option>
+            </select>
+          </label>
+        )}
+        {cfg.protocol === "tls" && (
+          <>
+            <label className="checkrow">
+              <input type="checkbox" checked={cfg.verify_tls !== false}
+                     onChange={(e) => set("verify_tls", e.target.checked)} />
+              <span>Verify the collector's certificate</span>
+            </label>
+            {cfg.verify_tls === false && (
+              <div className="faint" style={{ fontSize: 12 }}>
+                The audit trail will be sent to whatever answers at that address,
+                unverified. Use a CA file instead where you can.
+              </div>
+            )}
+            <label>
+              <span className="faint">CA file on the controller (optional)</span>
+              <input value={cfg.ca_file || ""} placeholder="/etc/ssl/certs/siem-ca.pem"
+                     onChange={(e) => set("ca_file", e.target.value)} />
+            </label>
+          </>
+        )}
+        <div className="form-row">
+          <label>
+            <span className="faint">Application name</span>
+            <input value={cfg.app_name || ""} maxLength={48}
+                   onChange={(e) => set("app_name", e.target.value)} />
+          </label>
+          <label style={{ maxWidth: 140 }}>
+            <span className="faint">Facility</span>
+            <input type="number" min="0" max="23" value={cfg.facility ?? 13}
+                   onChange={(e) => set("facility", Number(e.target.value))} />
+          </label>
+        </div>
+
+        <div className="section-title">What to forward</div>
+        <div className="faint" style={{ fontSize: 12, marginBottom: 6 }}>
+          Nothing ticked means every class of caller. The controller's own
+          read-only sweeps run against every host on every dashboard load, so
+          most deployments want them left out.
+        </div>
+        {OFFLOAD_SOURCES.map(([k, label, help]) => (
+          <label className="checkrow" key={k} title={help}>
+            <input type="checkbox" checked={(cfg.sources || []).includes(k)}
+                   onChange={() => toggleSource(k)} />
+            <span>{label} <span className="faint">— {help}</span></span>
+          </label>
+        ))}
+
+        <div className="section-title">Start from</div>
+        <label>
+          <select value={startAt} onChange={(e) => setStartAt(e.target.value)}>
+            <option value="now">The next entry (leave the retained history behind)</option>
+            <option value="all">Everything still retained (may be a lot)</option>
+            <option value="">Where it left off (don't move the cursor)</option>
+          </select>
+        </label>
+
+        {err && <div className="error-box" style={{ marginTop: 10 }}>{err}</div>}
+        {msg && <div className="ok-box" style={{ marginTop: 10 }}>{msg}</div>}
+        <div className="spread" style={{ marginTop: 14 }}>
+          <button className="btn" onClick={save} disabled={saving}>
+            {saving ? "Saving…" : "Save"}
+          </button>
+          <button className="btn ghost" onClick={test} disabled={testing || !cfg.host}>
+            {testing ? "Sending…" : "Send a test message"}
+          </button>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="section-title" style={{ marginTop: 0 }}>Is anything leaving?</div>
+        {/* The numbers that answer it. "Sent 40000" alone says nothing; the
+            backlog is what tells an operator the offload is keeping up. */}
+        <div className="kv"><span className="faint">Forwarded so far</span>
+          <span>{state?.sent ?? 0}</span></div>
+        <div className="kv"><span className="faint">Waiting to be sent</span>
+          <span>{state?.behind ?? 0}</span></div>
+        <div className="kv"><span className="faint">Last sent</span>
+          <span>{state?.last_sent_at ? fmtDate(state.last_sent_at) : "never"}</span></div>
+        <div className="kv"><span className="faint">Cursor</span>
+          <span className="mono">{state?.cursor_id ?? 0} of {state?.newest_id ?? 0}</span></div>
+        {state?.last_error
+          ? <div className="error-box" style={{ marginTop: 10 }}>
+              <div><b>Last error</b> {state.last_error_at ? `· ${fmtDate(state.last_error_at)}` : ""}</div>
+              <div className="mono" style={{ fontSize: 12 }}>{state.last_error}</div>
+              <div className="faint" style={{ fontSize: 12, marginTop: 6 }}>
+                The entries it could not send are still queued — the cursor does
+                not move past a failure.
+              </div>
+            </div>
+          : <div className="faint" style={{ fontSize: 12, marginTop: 10 }}>
+              No send has failed.
+            </div>}
+        <button className="btn ghost sm" style={{ marginTop: 12 }} onClick={load}>Refresh</button>
+        <div className="faint" style={{ fontSize: 12, marginTop: 14 }}>
+          Retention here is by row count (SYSIBLE_ACTIVITY_LOG_MAX_ROWS, 500000 by
+          default). Once a collector owns the long-term copy you can set it to 0
+          and let the controller keep only what the console needs.
+        </div>
+      </div>
     </div>
   );
 }

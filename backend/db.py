@@ -781,6 +781,14 @@ def init_db():
     cur.execute("PRAGMA table_info(activity_log)")
     if "source" not in {c[1] for c in cur.fetchall()}:
         cur.execute("ALTER TABLE activity_log ADD COLUMN source TEXT")
+    # Reports ask for "everything in March" — a date RANGE over a table capped at
+    # half a million rows. Without an index on timestamp that is a full scan per
+    # report; with one it is a range seek. Also index source, because the feed's
+    # default view asks for one class of caller and the sweeps outnumber operator
+    # actions by orders of magnitude, so the filter has to happen in SQLite rather
+    # than in the browser.
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_log (timestamp)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_activity_source_id ON activity_log (source, id)")
     cur.execute("""
     CREATE TABLE IF NOT EXISTS audit_chain_head (
         chain TEXT PRIMARY KEY,
@@ -2880,21 +2888,54 @@ def get_agent_hostname(host_id):
     return (row[0] if row else None) or host_id
 
 
-def get_activity_log(limit=200, since_id=0, source=None):
+ACTIVITY_SOURCES = ("user", "api", "automation", "schedule")
+
+
+def _activity_where(source):
+    """(sql-fragment, args) selecting one class of caller, or ("", []) for all.
+
+    `source` may name one class or several, comma-separated — the feed's chips
+    ask for one, a report asks for "everything a person or a schedule did".
+    An unknown name selects nothing rather than quietly widening to everything:
+    a filter that cannot be honoured must not answer with the unfiltered set."""
+    if not source:
+        return "", []
+    names = [s.strip() for s in str(source).split(",") if s.strip()]
+    if not names:
+        return "", []
+    if any(n not in ACTIVITY_SOURCES for n in names):
+        return "0", []          # no such class — match nothing, not everything
+    marks = ", ".join("?" for _ in names)
+    return f"COALESCE(source, 'api') IN ({marks})", list(names)
+
+
+def get_activity_log(limit=200, since_id=0, source=None, before_id=0):
     """Newest-first activity rows. `source` filters to one class of caller —
-    'user', 'api' or 'automation' — so an operator can read what PEOPLE did
-    without the controller's own read-only sweeps burying it. Rows written before
-    the column existed have source NULL and are treated as 'api', which is what
-    they were (the pre-existing feed was overwhelmingly key-only dispatch)."""
+    'user', 'api', 'automation' or 'schedule' — so an operator can read what
+    PEOPLE did without the controller's own read-only sweeps burying it. Rows
+    written before the column existed have source NULL and are treated as 'api',
+    which is what they were (the pre-existing feed was overwhelmingly key-only
+    dispatch).
+
+    The filter is applied HERE, in SQL, before the LIMIT. Filtering after the
+    limit — fetch the newest 200 of everything, then narrow in the browser —
+    is what made the feed look like it only held today: on a fleet of any size
+    the sweeps fill those 200 rows within hours, so the handful of operator
+    actions that survived the narrowing were all that was left to show.
+
+    `before_id` pages BACKWARDS: rows older than that id, newest-first. That is
+    how the console reaches last week without asking for every row since.
+    `since_id` is the forward/incremental poll and takes precedence."""
     conn = _connect()
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
     cols = "id, timestamp, username, host, description, command, COALESCE(source, 'api') AS source"
-    where = ""
-    args_pre = []
-    if source in ("user", "api", "automation"):
-        where = "COALESCE(source, 'api') = ? AND "
-        args_pre = [source]
+    src_sql, src_args = _activity_where(source)
+
+    def _where(*extra):
+        parts = [p for p in ([src_sql] + list(extra)) if p]
+        return ("WHERE " + " AND ".join(parts)) if parts else ""
+
     if since_id and since_id > 0:
         # Incremental poll: select the CONTIGUOUS oldest-unseen window above since_id
         # (ORDER BY id ASC), not the newest `limit`. A plain `id > since_id ORDER BY id
@@ -2903,19 +2944,74 @@ def get_activity_log(limit=200, since_id=0, source=None):
         # gets them again (audit-feed data loss during a fleet-wide burst). We keep the
         # newest-first RESPONSE shape by reversing, so callers are unaffected.
         cur.execute(
-            f"SELECT {cols} FROM activity_log WHERE {where}id > ? ORDER BY id ASC LIMIT ?",
-            (*args_pre, since_id, limit),
+            f"SELECT {cols} FROM activity_log {_where('id > ?')} ORDER BY id ASC LIMIT ?",
+            (*src_args, since_id, limit),
         )
         rows = [dict(r) for r in cur.fetchall()]
         rows.reverse()
+    elif before_id and before_id > 0:
+        # Page back: the newest `limit` rows OLDER than before_id.
+        cur.execute(
+            f"SELECT {cols} FROM activity_log {_where('id < ?')} ORDER BY id DESC LIMIT ?",
+            (*src_args, before_id, limit),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
     else:
         # Initial / latest-N view: newest-first.
         cur.execute(
-            f"SELECT {cols} FROM activity_log {('WHERE ' + where[:-5]) if where else ''} "
-            "ORDER BY id DESC LIMIT ?",
-            (*args_pre, limit),
+            f"SELECT {cols} FROM activity_log {_where()} ORDER BY id DESC LIMIT ?",
+            (*src_args, limit),
         )
         rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+    return rows
+
+
+def count_activity_sources():
+    """How many retained rows each class of caller holds, plus the id of the
+    oldest and newest retained row and their timestamps.
+
+    The feed's chips used to count only what the browser had already fetched, so
+    "People 0 · Automation 23" meant "none of the newest 23 rows were a person"
+    while the log itself held thousands of them. A count has to come from the
+    table or it is not a count."""
+    conn = _connect()
+    cur = conn.cursor()
+    out = {"counts": {s: 0 for s in ACTIVITY_SOURCES}, "total": 0,
+           "oldest_id": 0, "newest_id": 0, "oldest_ts": None, "newest_ts": None}
+    try:
+        for src, n in cur.execute(
+                "SELECT COALESCE(source, 'api'), COUNT(*) FROM activity_log GROUP BY 1"):
+            out["counts"][src] = out["counts"].get(src, 0) + n
+            out["total"] += n
+        row = cur.execute("SELECT MIN(id), MAX(id), MIN(timestamp), MAX(timestamp) "
+                          "FROM activity_log").fetchone()
+        if row and row[1]:
+            out["oldest_id"], out["newest_id"] = row[0] or 0, row[1] or 0
+            out["oldest_ts"], out["newest_ts"] = row[2], row[3]
+    finally:
+        conn.close()
+    return out
+
+
+def activity_between(start_ts, end_ts, source=None, limit=0):
+    """Every retained activity row in [start_ts, end_ts), oldest-first — the
+    report's reading of the log. `limit` of 0 means no cap: a monthly report
+    that silently stopped at 200 rows would be worse than no report at all.
+    Callers that must bound the response pass one explicitly."""
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cols = "id, timestamp, username, host, description, command, COALESCE(source, 'api') AS source"
+    src_sql, src_args = _activity_where(source)
+    parts = [p for p in (src_sql, "timestamp >= ?", "timestamp < ?") if p]
+    sql = (f"SELECT {cols} FROM activity_log WHERE " + " AND ".join(parts)
+           + " ORDER BY timestamp ASC, id ASC")
+    args = [*src_args, float(start_ts), float(end_ts)]
+    if limit and limit > 0:
+        sql += " LIMIT ?"
+        args.append(int(limit))
+    rows = [dict(r) for r in cur.execute(sql, args)]
     conn.close()
     return rows
 

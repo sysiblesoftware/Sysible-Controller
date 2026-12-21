@@ -1937,9 +1937,22 @@ def exec_remote(name: str, body: ExecRequest, request: Request):
     # Activity feed: record admin-initiated SSH exec (identity from the token),
     # unless this is a background/internal read (body.log=False, e.g. the user-list
     # sync) which isn't an operator action. Tokenless internal probes carry no admin.
+    #
+    # A SCHEDULED run is tokenless too — it fires at 02:00 with nobody logged in —
+    # and so fell through this `if admin` and wrote NOTHING. A nightly fleet patch
+    # therefore left no trace in the activity feed at all; the only record was the
+    # schedule's own "last run" field. It is now recorded as 'schedule', which is
+    # what it is: not a person, and not an integration either. `admin is None` here
+    # already means _authorize_exec accepted a controller-internal caller (any other
+    # tokenless request was refused above), so this cannot be forged off the network.
     if admin and body.log:
         from backend.db import log_activity
         log_activity(admin, name, body.description or ("ran: " + body.cmd[:80]), body.cmd)
+    elif body.scheduled and body.log and admin is None:
+        from backend.db import log_activity
+        log_activity("schedule", name,
+                     body.description or ("ran: " + body.cmd[:80]), body.cmd,
+                     source="schedule")
 
     host = hosts[name]
     ssh_user = host["user"]

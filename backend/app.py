@@ -1692,12 +1692,21 @@ def queue_agent_task(host_id: str, body: TaskCreateRequest, request: Request):
     # reads (sync_users, ssh_* — the background probes) stay out of the feed as
     # before via _NON_LOGGED_KINDS.
     if body.kind not in _NON_LOGGED_KINDS:
-        actor = run_as or "api-key"
+        # An unattended scheduled run has no operator token by design — it fires at
+        # 02:00 with nobody logged in — so it used to land here as a nameless
+        # 'api-key' row, indistinguishable from any other key-only call, and the
+        # console's "what did people do" view hid it. It is now attributed to
+        # 'schedule', but ONLY for the loopback caller: the co-located BFF is what
+        # runs the scheduler, and a key-holder off the network must not be able to
+        # dress its own dispatch up as one of the controller's own schedules.
+        scheduled = bool(getattr(body, "scheduled", False)) and _internal_caller(request)
+        actor = run_as or ("schedule" if scheduled else "api-key")
         should_log = body.log if run_as else True
         if should_log:
             desc = body.description or _describe_command(body.command)
             log_activity(actor, get_agent_hostname(host_id), desc, body.command,
-                         source=_classify_activity(body.command, desc, bool(run_as)))
+                         source=_classify_activity(body.command, desc, bool(run_as),
+                                                   scheduled=scheduled))
 
     return {
         "task_id": task_id,
@@ -1713,16 +1722,25 @@ def post_activity_route(body: ActivityLogRequest, request: Request):
     caller's admin token; read-only auditors are refused."""
     token = request.headers.get("X-Sysible-Admin-Token")
     admin = resolve_admin_token(token) if token else None
-    if not admin:
+    # The scheduler writes ONE summary row per run ("Nightly patching · 9/10
+    # hosts succeeded · 1 offline") and has no operator token to present: it
+    # fires at 02:00 with nobody logged in. Accepted only from the loopback
+    # caller — the co-located BFF that runs it — and recorded as 'schedule',
+    # never as a person. A key-holder off the network gets the 401 below.
+    scheduled = bool(getattr(body, "scheduled", False))
+    if not admin and not (scheduled and _internal_caller(request)):
         raise HTTPException(status_code=401, detail="A login token is required for this action.")
-    if admin.get("role") == "auditor":
+    if admin and admin.get("role") == "auditor":
         raise HTTPException(status_code=403, detail="Auditor accounts are read-only.")
     # Bound the free-text fields — this is a one-line summary, not a payload.
     desc = (body.description or "").strip()[:200]
     if not desc:
         raise HTTPException(status_code=400, detail="description required")
-    # An admin token resolved, so this is unambiguously a person.
-    log_activity(admin["username"], (body.host or "")[:200], desc, "", source="user")
+    if admin:
+        # An admin token resolved, so this is unambiguously a person.
+        log_activity(admin["username"], (body.host or "")[:200], desc, "", source="user")
+    else:
+        log_activity("schedule", (body.host or "")[:200], desc, "", source="schedule")
     return {"ok": True}
 
 
@@ -2154,16 +2172,38 @@ def _describe_command(command: str) -> str:
     return "ran %s" % shape
 
 
-def _classify_activity(command: str, description: str, has_identity: bool) -> str:
-    """Where an activity row came from: 'automation' for the controller's own
-    read-only sweeps, 'user' when an operator identity was attributed, else
-    'api'. Derived server-side — a caller does not get to label its own rows."""
+def _internal_caller(request: Request) -> bool:
+    """Whether this request came from a genuine controller-internal principal —
+    the co-located BFF on loopback — rather than an API-key holder off the
+    network. Delegates to remote_routes._internal_exec_allowed so there is
+    exactly ONE answer to that question in the controller; imported inside the
+    function to keep the module import order unchanged."""
+    try:
+        from backend.remote_routes import _internal_exec_allowed
+    except Exception:            # pragma: no cover - remote routes always load
+        return False
+    return _internal_exec_allowed(request)
+
+
+def _classify_activity(command: str, description: str, has_identity: bool,
+                       scheduled: bool = False) -> str:
+    """Where an activity row came from: 'schedule' for an unattended run the
+    controller's own scheduler started, 'automation' for its read-only sweeps,
+    'user' when an operator identity was attributed, else 'api'.
+
+    Derived server-side — a caller does not get to label its own rows. `scheduled`
+    is the one input that comes from the request, and only the loopback caller
+    (the co-located BFF, which is what runs the scheduler) is allowed to set it:
+    see the internal check at each dispatch route. An operator identity still
+    wins, because a schedule run by hand from the console IS that person acting."""
     c = (command or "")
     d = (description or "").strip().lower()
     for fragment, text, src in _COMMAND_SIGNATURES:
         if src == "automation" and (fragment in c or d == text):
             return "automation"
-    return "user" if has_identity else "api"
+    if has_identity:
+        return "user"
+    return "schedule" if scheduled else "api"
 
 
 @app.get("/agents/{host_id}/tasks")
@@ -2663,20 +2703,86 @@ def get_edition():
     return edition_info()
 
 
+def _checked_source(source: str):
+    """The `source` query parameter, validated, or None for "no filter".
+
+    A name that is not a class of caller is REFUSED (400) rather than ignored.
+    Ignoring it — the behaviour until now — answered a filtered request with the
+    unfiltered feed, which an operator reads as "this is what people did" when it
+    is in fact everything. Returning nothing instead would read as "nobody did
+    anything". Both are specific, wrong answers to a question the controller
+    could not understand; saying so is the only honest third option, and the
+    console only ever sends names from a closed set, so nothing in the UI can
+    reach this."""
+    names = [n.strip() for n in (source or "").split(",") if n.strip()]
+    if not names:
+        return None
+    from backend.db import ACTIVITY_SOURCES
+    bad = [n for n in names if n not in ACTIVITY_SOURCES]
+    if bad:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"no such activity source: {', '.join(bad)} "
+                    f"(valid: {', '.join(ACTIVITY_SOURCES)})"))
+    return ",".join(names)
+
+
 @app.get("/activity-log", dependencies=[Depends(require_api_key), Depends(require_activity_viewer)])
-def get_activity_log_route(limit: int = 200, since_id: int = 0, source: str = ""):
+def get_activity_log_route(limit: int = 200, since_id: int = 0, source: str = "",
+                           before_id: int = 0):
     """Human-readable, attributed feed of actions the controller carried out
     (who did what, where) - a fleet-wide audit view. Visible to superusers and
     the read-only 'auditor' role (see require_activity_viewer). The controller
     service log below stays superuser-only. `since_id` lets the GUI poll for
-    only new rows.
+    only new rows; `before_id` pages back through older ones.
 
     `source` narrows the feed to one class of caller — 'user' (an operator did
-    it), 'api' (a key-only call) or 'automation' (the controller's own read-only
-    sweeps). Without it the sweeps, which run against every host on every
-    dashboard load, bury everything a person actually did."""
+    it), 'api' (a key-only call), 'automation' (the controller's own read-only
+    sweeps) or 'schedule' (an unattended scheduled run). Without it the sweeps,
+    which run against every host on every dashboard load, bury everything a
+    person actually did. The narrowing happens in SQL, before the limit, so
+    asking for 200 operator actions returns 200 operator actions rather than
+    whatever survives in the newest 200 rows of everything."""
     return {"entries": get_activity_log(limit=_clamp_limit(limit), since_id=since_id,
-                                        source=(source or None))}
+                                        source=_checked_source(source), before_id=before_id)}
+
+
+@app.get("/activity-log/summary",
+         dependencies=[Depends(require_api_key), Depends(require_activity_viewer)])
+def activity_log_summary_route():
+    """How much of each class of caller the RETAINED log actually holds, and the
+    id/timestamp of its oldest and newest row. The console's filter chips show
+    these, so a count means "the log holds this many" rather than "this many of
+    whatever happened to be fetched"."""
+    from backend.db import count_activity_sources
+    return count_activity_sources()
+
+
+@app.get("/activity-log/range",
+         dependencies=[Depends(require_api_key), Depends(require_activity_viewer)])
+def activity_log_range_route(start: float, end: float, source: str = "", limit: int = 0):
+    """Every retained activity row in [start, end) as unix seconds, oldest-first —
+    the read behind the daily / monthly / yearly report. Unbounded by default: a
+    monthly report that silently stopped at 200 rows would be worse than none.
+    `limit` caps it when a caller needs a bounded response.
+
+    A range wider than SYSIBLE_REPORT_MAX_DAYS (default 400 days, enough for a
+    full year plus the slack a timezone and a leap day need) is refused rather
+    than served as a table scan of the whole log."""
+    try:
+        start_f, end_f = float(start), float(end)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="start and end must be unix timestamps")
+    if end_f <= start_f:
+        raise HTTPException(status_code=400, detail="end must be after start")
+    max_days = float(os.getenv("SYSIBLE_REPORT_MAX_DAYS", "400") or 400)
+    if (end_f - start_f) > max_days * 86400:
+        raise HTTPException(status_code=400,
+                            detail=f"range too wide — at most {int(max_days)} days")
+    from backend.db import activity_between
+    return {"entries": activity_between(start_f, end_f, source=_checked_source(source),
+                                        limit=_clamp_limit(limit, lo=0, hi=200000) if limit else 0),
+            "start": start_f, "end": end_f}
 
 
 @app.get("/activity-log/verify",

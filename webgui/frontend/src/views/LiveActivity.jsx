@@ -83,26 +83,48 @@ export function isAutomationActor(name) {
   return AUTOMATION_RX.test(String(name || ""));
 }
 
-// What KIND of caller a row came from. The controller now classifies this
-// server-side ('user' | 'api' | 'automation'), which is the only way to tell
-// "api-key collected host posture" — a sweep that runs against every host on
-// every dashboard load — from "api-key ran rm -rf", which is a key-only action
-// you very much want to see. Rows written before that column existed all read
-// 'api', so the old username heuristic stays as the fallback for them.
+// What KIND of caller a row came from. The controller classifies this
+// server-side ('user' | 'api' | 'automation' | 'schedule'), which is the only
+// way to tell "api-key collected host posture" — a sweep that runs against every
+// host on every dashboard load — from "api-key ran rm -rf", which is a key-only
+// action you very much want to see. Rows written before that column existed all
+// read 'api', so the old username heuristic stays as the fallback for them.
 export function activityClass(row) {
   const src = row && row.source;
-  if (src === "automation" || src === "user") return src;
+  if (src === "automation" || src === "user" || src === "schedule") return src;
   return isAutomationActor(row && row.username) ? "automation" : (src || "api");
 }
 
-export const SOURCE_LABEL = { user: "Person", api: "API", automation: "Automation" };
+export const SOURCE_LABEL = { user: "Person", api: "API", automation: "Automation",
+                              schedule: "Schedule" };
 
+// Each chip names the class the CONTROLLER filters on (`src`), so the narrowing
+// happens in SQL before the limit. `src: ""` means no filter at all.
 export const ACTIVITY_FILTERS = [
-  { key: "people", label: "People", help: "Actions an operator took." },
-  { key: "api", label: "API", help: "Key-only calls with no operator identity." },
-  { key: "automation", label: "Automation", help: "The controller's own read-only sweeps." },
-  { key: "all", label: "All", help: "Everything, unfiltered." },
+  { key: "people", src: "user", label: "People", help: "Actions an operator took." },
+  { key: "schedule", src: "schedule", label: "Scheduled",
+    help: "Unattended runs the controller's own scheduler started." },
+  { key: "api", src: "api", label: "API", help: "Key-only calls with no operator identity." },
+  { key: "automation", src: "automation", label: "Automation",
+    help: "The controller's own read-only sweeps." },
+  { key: "all", src: "", label: "All", help: "Everything, unfiltered." },
 ];
+const FILTER_SRC = Object.fromEntries(ACTIVITY_FILTERS.map((f) => [f.key, f.src]));
+
+// How many rows one request asks for. The feed's job is "what happened",
+// and 200 rows of ONE class is a far longer stretch of history than 200 rows
+// of everything, which the sweeps fill in hours.
+const PAGE = 200;
+
+// Merge a freshly fetched page into the rows already held, newest-first and
+// de-duplicated by id. Auto-refresh must not throw away pages the operator
+// paged back to, and paging back must not drop the newest rows.
+export function mergeActivity(existing, incoming) {
+  const byId = new Map();
+  for (const r of existing || []) byId.set(r.id, r);
+  for (const r of incoming || []) byId.set(r.id, r);   // the fresher copy wins
+  return [...byId.values()].sort((a, b) => (b.id || 0) - (a.id || 0));
+}
 
 export default function LiveActivity({ role }) {
   // The read-only 'auditor' role may read the activity feed but NOT the
@@ -125,6 +147,12 @@ export default function LiveActivity({ role }) {
   // Default to People: the feed's job is "who did what", and the sweeps outnumber
   // real actions by orders of magnitude on any real fleet.
   const [srcFilter, setSrcFilter] = useState("people");
+  // Per-source counts over the WHOLE retained log, not over the page the browser
+  // happens to hold. "People 0 · Automation 23" used to mean "none of the newest
+  // 23 rows was a person" while the log held thousands of them.
+  const [summary, setSummary] = useState(null);
+  const [older, setOlder] = useState(false);   // a "load older" fetch is in flight
+  const [exhausted, setExhausted] = useState(false);  // the last page came back short
   const timer = useRef(null);
 
   useEffect(() => { api.hosts().then((d) => setHostInv(d.hosts || [])).catch(() => {}); }, []);
@@ -132,8 +160,13 @@ export default function LiveActivity({ role }) {
   async function load() {
     try {
       if (tab === "activity") {
-        const d = await api.activity(200);
-        setActivity(d.activity || []);
+        // Ask the CONTROLLER for this class of caller. Narrowing here instead of
+        // in the browser is the whole fix: a page of 200 is 200 of what was asked
+        // for, not whatever survives filtering the newest 200 rows of everything.
+        const d = await api.activity(PAGE, 0, FILTER_SRC[srcFilter] || "");
+        const rows = d.activity || [];
+        setActivity((prev) => mergeActivity(prev, rows));
+        api.activitySummary().then(setSummary).catch(() => {});
       } else {
         const d = await api.controllerLog(500);
         setLog(typeof d === "string" ? d : (d.log || d.text || JSON.stringify(d)));
@@ -142,13 +175,39 @@ export default function LiveActivity({ role }) {
     finally { setLoaded(true); }   // an error is also an answer: stop saying "loading"
   }
 
+  // Page BACK through the log. Without this the console could only ever see the
+  // newest page, which is what "I only see logs from today" was.
+  async function loadOlder() {
+    const oldest = activity.reduce((m, r) => (m === 0 ? r.id : Math.min(m, r.id)), 0);
+    if (!oldest) return;
+    setOlder(true);
+    try {
+      const d = await api.activity(PAGE, 0, FILTER_SRC[srcFilter] || "", oldest);
+      const rows = d.activity || [];
+      setActivity((prev) => mergeActivity(prev, rows));
+      if (rows.length < PAGE) setExhausted(true);   // the log has no more of this class
+    } catch (e) { setErr(e.message); }
+    finally { setOlder(false); }
+  }
+
+  // Changing the class of caller is a NEW query, not a narrowing of what is
+  // already held: drop the rows and the paging state. The fetch is the effect
+  // below, which lists srcFilter among its dependencies — so the running
+  // auto-refresh interval is torn down and rebuilt around the NEW filter. An
+  // interval left in place would keep polling the class the operator just
+  // navigated away from and merge those rows back in behind their back.
+  useEffect(() => {
+    setActivity([]);
+    setExhausted(false);
+  }, [srcFilter]);
+
   useEffect(() => {
     setLoaded(false);
     load();
     if (auto) { timer.current = setInterval(load, 4000); }
     return () => clearInterval(timer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, auto]);
+  }, [tab, auto, srcFilter]);
 
   // Group first, then apply the view filters. Filtering is purely presentational
   // — the audit records behind these rows are untouched (and remain in the
@@ -158,26 +217,21 @@ export default function LiveActivity({ role }) {
     (a, b) => a.localeCompare(b));
   const ql = q.trim().toLowerCase();
   const shown = grouped.filter((g) => {
+    // The class of caller is filtered by the controller, so it is NOT re-applied
+    // here: doing both would narrow twice and hide rows the server already
+    // selected (a legacy row with no source column, say).
     if (filterUser && g.username !== filterUser) return false;
-    // Selecting a specific actor overrides the class filter, so you can still
-    // inspect exactly what one API key has been doing.
-    if (!filterUser && srcFilter !== "all") {
-      const cls = activityClass(g);
-      const want = srcFilter === "people" ? "user" : srcFilter;
-      if (cls !== want) return false;
-    }
     if (ql) {
       const hay = `${g.username || ""} ${(g.hosts || []).join(" ")} ${g.description || ""}`.toLowerCase();
       if (!hay.includes(ql)) return false;
     }
     return true;
   });
-  const counts = grouped.reduce((acc, g) => {
-    const c = activityClass(g);
-    acc[c] = (acc[c] || 0) + 1;
-    return acc;
-  }, {});
-  const countFor = (k) => (k === "all" ? grouped.length : counts[k === "people" ? "user" : k] || 0);
+  const countFor = (k) => {
+    if (!summary) return null;              // unknown is not zero
+    const c = summary.counts || {};
+    return k === "all" ? (summary.total || 0) : (c[FILTER_SRC[k]] || 0);
+  };
 
   return (
     <div>
@@ -195,7 +249,7 @@ export default function LiveActivity({ role }) {
 
       {err && <div className="error-box">{err}</div>}
 
-      {tab === "activity" && activity.length > 0 && (
+      {tab === "activity" && (
         <div className="spread" style={{ gap: 10, marginBottom: 10, flexWrap: "wrap", alignItems: "center" }}>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter user / host / action…"
@@ -206,33 +260,45 @@ export default function LiveActivity({ role }) {
                 <option key={u} value={u}>{u}{isAutomationActor(u) ? " (automation)" : ""}</option>
               ))}
             </select>
-            {/* Who did it. The records are untouched — this only filters the view. */}
+            {/* Who did it. The controller filters on this; the counts are of the
+                whole retained log, not of the page on screen. */}
             <span className="seg" role="group" aria-label="Filter by caller">
               {ACTIVITY_FILTERS.map((f) => (
                 <button key={f.key} type="button" title={f.help}
                         className={"btn sm" + (srcFilter === f.key ? "" : " ghost")}
                         aria-pressed={srcFilter === f.key}
                         onClick={() => setSrcFilter(f.key)}>
-                  {f.label} <span className="faint">{countFor(f.key)}</span>
+                  {f.label} <span className="faint">{countFor(f.key) ?? "…"}</span>
                 </button>
               ))}
             </span>
           </div>
-          <span className="faint" style={{ fontSize: 12 }}>{shown.length} of {grouped.length} shown</span>
+          <span className="faint" style={{ fontSize: 12 }}>
+            {shown.length} of {grouped.length} loaded
+            {summary && summary.oldest_ts ? ` · log holds ${summary.total} entries back to ${fmtTime(summary.oldest_ts)}` : ""}
+          </span>
         </div>
       )}
 
       {tab === "activity" ? (
         !loaded ? <div className="empty"><span className="spin" /> Loading activity…</div> :
-        activity.length === 0 ? <div className="empty">No activity recorded yet.</div> :
-        shown.length === 0 ? <div className="empty">No activity matches this filter. Pick <b>All</b> to see all {grouped.length} entries.</div> : (
+        activity.length === 0 ? (
+          <div className="empty">
+            No {srcFilter === "all" ? "" : (ACTIVITY_FILTERS.find((f) => f.key === srcFilter)?.label || "").toLowerCase() + " "}
+            activity recorded yet.
+            {srcFilter !== "all" && summary && (summary.total || 0) > 0 &&
+              <> The log holds {summary.total} entries in total — pick <b>All</b> to see them.</>}
+          </div>
+        ) :
+        shown.length === 0 ? <div className="empty">No activity matches this filter. Clear the search box or pick <b>All</b> to see all {grouped.length} loaded entries.</div> : (
+          <>
           <div style={{ overflowX: "auto" }}>
           <table>
             <thead><tr><th>Time</th><th>User</th><th>Source</th><th>Host</th><th>Action</th></tr></thead>
             <tbody>
               {shown.map((a, i) => (
                 <tr key={a.id ?? i} style={{ cursor: "pointer" }}
-                    onClick={() => { setDetail({ ...a, host: a.hosts.join(", ") }); setCopied(false); }}
+                    onClick={() => setDetail({ ...a, host: a.hosts.join(", ") })}
                     title="Click to see the exact command">
                   <td className="faint mono">{fmtTime(a.timestamp)}</td>
                   <td>{a.username || "(unknown)"}</td>
@@ -244,6 +310,14 @@ export default function LiveActivity({ role }) {
             </tbody>
           </table>
           </div>
+          <div style={{ display: "flex", justifyContent: "center", marginTop: 10 }}>
+            {exhausted
+              ? <span className="faint" style={{ fontSize: 12 }}>That is the whole retained log for this filter.</span>
+              : <button className="btn ghost sm" onClick={loadOlder} disabled={older}>
+                  {older ? <><span className="spin" /> Loading…</> : "Load older entries"}
+                </button>}
+          </div>
+          </>
         )
       ) : (
         <>

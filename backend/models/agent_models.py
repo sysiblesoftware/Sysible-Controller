@@ -158,6 +158,12 @@ class TaskCreateRequest(BaseModel):
     # result looks like it failed — a test an operator's script passes while
     # every privileged line inside it was refused.
     want_root: bool = False
+    # This dispatch is an unattended run the controller's own scheduler started,
+    # not a person and not an integration. Honoured ONLY for a loopback caller
+    # (the co-located BFF, which is what runs the scheduler) — see the internal
+    # check in the route — so a key-holder off the network cannot label its own
+    # commands as one of the controller's schedules.
+    scheduled: bool = False
 
 
 class ActivityLogRequest(BaseModel):
@@ -165,6 +171,9 @@ class ActivityLogRequest(BaseModel):
     single grouped summary for a multi-host tool run."""
     host: str = Field(default="", max_length=_HOSTNAME_MAX)
     description: str = Field(max_length=4096)
+    # The scheduler's own per-run summary row. Tokenless, loopback-only: see
+    # TaskCreateRequest.scheduled and the route's internal check.
+    scheduled: bool = False
 
 
 class TaskResultRequest(BaseModel):

@@ -193,6 +193,42 @@ The **Dashboard/Fleet** view rolls up live **health** (OK/Warning/Critical) and 
 read-only **compliance & posture** scan per environment, worst-first and expandable
 to hosts. **Find any action by name** with the dashboard search box.
 
+### Activity, logs and reports
+
+**Activity & Logs** is the attributed feed of everything the Controller carried
+out: who did what, where, and the exact command. The chips above it narrow the
+feed by the kind of caller —
+
+- **People** — an operator did it, under their own identity.
+- **Scheduled** — an unattended run the Controller's own scheduler started. It
+  carries no operator token, because nobody is logged in at 02:00, so it is
+  attributed to `schedule` with the schedule's creator named in the description.
+- **API** — a key-only call with no operator identity.
+- **Automation** — the Controller's own read-only sweeps (posture, health, patch
+  status), which run against every host on every dashboard load and otherwise
+  outnumber everything else by orders of magnitude.
+
+The narrowing happens on the server, before the row limit, so asking for 200
+operator actions returns 200 operator actions rather than whatever survives in
+the newest 200 rows of everything. The count on each chip is of the whole
+retained log, not of the page on screen, and **Load older entries** pages back
+through it. Retention is by row count (`SYSIBLE_ACTIVITY_LOG_MAX_ROWS`, default
+500000 — months of history); set it to `0` when an external SIEM owns retention.
+
+**Reports** builds one reporting period — a **day**, a **month** or a **year** —
+across the fleet, patching, scheduled events and activity, and exports it as
+**CSV**, **JSON**, or a **PDF** via the browser's own print dialog. The period's
+boundaries are measured in *your* timezone, not the container's.
+
+Two kinds of record go into it, and the report says which is which:
+
+- **Period-scoped** — activity, patching actions, reboots and scheduled runs, all
+  read from the activity log, which is durable and timestamped.
+- **Current state** — the host inventory and the pending-update counts. The
+  Controller keeps no daily snapshot of either, so these describe the fleet *now*,
+  with the age of the patch sweep they came from. A report never starts a sweep
+  of its own: it is a read.
+
 ---
 
 ## 8. Terminals and file transfer (Sysible Connect)

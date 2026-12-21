@@ -2345,7 +2345,12 @@ def _run_scheduled_job(job):
         # Tokenless (unattended root) + needs_sudo=False: no operator/become needed.
         # The creator is named in the description so the activity log still
         # attributes the (root) run to whoever set the schedule up.
-        r = _dispatch_one(e, cmd, "command", None, None, desc, needs_sudo=False)
+        # scheduled=True is what gets the run INTO that log: without it the
+        # tokenless SSH path wrote nothing at all and the agent path wrote an
+        # anonymous 'api-key' row, so a nightly fleet patch was invisible in
+        # the feed and the only record was the schedule's own "last run" field.
+        r = _dispatch_one(e, cmd, "command", None, None, desc, needs_sudo=False,
+                          scheduled=True)
         if r.get("ok") or r.get("code") == 0 or (action == "reboot" and not r.get("error")):
             ok += 1
             continue
@@ -2384,31 +2389,68 @@ def _run_scheduled_job(job):
     return status, detail + _unresolved
 
 
+def _log_schedule_run(job, status, detail):
+    """Write ONE activity row summarising a scheduled run, alongside the per-host
+    rows the dispatch itself produced.
+
+    Asked for as "I don't see the scheduled actions in the logs". The per-host
+    rows say what ran where; this row says that the SCHEDULE fired and how it
+    went — "Nightly patching · 9/10 host(s) succeeded · 1 offline: prod3" — which
+    is the line an operator is actually looking for when they want to know
+    whether last night's patching happened. Best-effort: a schedule that ran must
+    never be reported as failed because the controller could not be told about it.
+    """
+    name = (job.get("name") or schedules.ACTIONS.get(job.get("action"), job.get("action"))
+            or "schedule")
+    desc = f"Scheduled: {name} · {status} · {detail}"
+    try:
+        _with_token(None, lambda: api.log_action("", desc, scheduled=True))
+    except Exception as e:
+        _log.warning("could not record scheduled run %s in the activity log: %s",
+                     job.get("id"), e)
+
+
 _SCHED_STARTED = False
+
+
+def _run_due_jobs():
+    """One pass of the scheduler: run everything that is due and record it.
+
+    Split out of the loop below so the sequence — advance, run, record the run,
+    record the ACTIVITY row — can be tested. An infinite `while True` cannot be,
+    and the activity row is the part an operator reads, so leaving it untestable
+    is how it would quietly stop being written again."""
+    ran = 0
+    for job in schedules.due_jobs():
+        # Advance + persist next_run BEFORE running. If the advance can't
+        # be recorded, skip the run — otherwise a persistent save failure
+        # leaves next_run in the past and the job re-fires every 30s
+        # (a fleet-wide dispatch storm).
+        try:
+            if not schedules.advance_next_run(job["id"]):
+                continue
+        except Exception:
+            continue
+        try:
+            st, detail = _run_scheduled_job(job)
+        except Exception as e:  # never let one job kill the loop
+            st, detail = "error", str(e)
+        try:
+            schedules.record_run(job["id"], st, detail)
+        except Exception:
+            pass
+        # ... and into the activity feed, which is where an operator looks to
+        # find out whether last night's patching happened.
+        _log_schedule_run(job, st, detail)
+        ran += 1
+    return ran
 
 
 def _scheduler_loop():
     import time as _t
     while True:
         try:
-            for job in schedules.due_jobs():
-                # Advance + persist next_run BEFORE running. If the advance can't
-                # be recorded, skip the run — otherwise a persistent save failure
-                # leaves next_run in the past and the job re-fires every 30s
-                # (a fleet-wide dispatch storm).
-                try:
-                    if not schedules.advance_next_run(job["id"]):
-                        continue
-                except Exception:
-                    continue
-                try:
-                    st, detail = _run_scheduled_job(job)
-                except Exception as e:  # never let one job kill the loop
-                    st, detail = "error", str(e)
-                try:
-                    schedules.record_run(job["id"], st, detail)
-                except Exception:
-                    pass
+            _run_due_jobs()
         except Exception:
             pass
         _t.sleep(30)
@@ -3763,9 +3805,96 @@ def _wrap(fn):
 # Live Activity & Logs
 # ----------------------------------------------------------------------
 @app.get("/api/activity")
-def activity(limit: int = 200, since_id: int = 0, request: Request = None, user: str = Depends(require_login)):
+def activity(limit: int = 200, since_id: int = 0, source: str = "", before_id: int = 0,
+             request: Request = None, user: str = Depends(require_login)):
+    """The activity feed. `source` ('user' | 'api' | 'automation' | 'schedule',
+    or several comma-separated) is forwarded to the controller, which applies it
+    in SQL BEFORE the limit — the console used to fetch the newest 200 rows of
+    everything and narrow them in the browser, which on any real fleet meant the
+    sweeps filled the window and the feed looked like it only held today."""
     # /activity-log is superuser-gated on the controller — pass the admin token.
-    return _wrap(lambda: _as_admin(request, lambda: {"activity": api.get_activity_log(limit=limit, since_id=since_id)}))
+    return _wrap(lambda: _as_admin(request, lambda: {"activity": api.get_activity_log(
+        limit=limit, since_id=since_id, source=source, before_id=before_id)}))
+
+
+# ----------------------------------------------------------------------
+# Reports — daily / monthly / yearly
+# ----------------------------------------------------------------------
+# Asked for as "there should be some kind of exportable daily monthly and yearly
+# report on all hosts, patching, scheduled events etc".
+#
+# Read-only and auditor-visible, like the activity feed it is mostly built from.
+# It never KICKS a sweep: a report is a read, and a monthly report that fanned
+# out a patch scan to the whole fleet would be a very expensive way to look at
+# last month. It reports the last sweep it has, with the sweep's age attached.
+from webgui import reports as _reports  # noqa: E402
+
+
+def _report_payload(request, user, period, date, tz, source):
+    from fastapi import HTTPException as _HTTPException
+    try:
+        start, end, label = _reports.period_bounds(period, date, tz)
+    except ValueError as e:
+        raise _HTTPException(status_code=400, detail=str(e))
+
+    # The fleet inventory, exactly as every other screen sees it.
+    try:
+        fleet = hosts(user=user).get("hosts") or []
+    except Exception:                      # noqa: BLE001 - a report must still render
+        fleet = []
+
+    # The last patch sweep, from the cache. Never a fresh fan-out.
+    with _UPDATES_LOCK:
+        pending = list(_UPDATES_CACHE.get("hosts") or [])
+        pending_ts = _UPDATES_CACHE.get("ts") or 0
+
+    try:
+        jobs = schedules.list_jobs()
+    except Exception:                      # noqa: BLE001
+        jobs = []
+
+    rows = _as_admin(request, lambda: api.get_activity_between(start, end, source=source))
+
+    version = ""
+    try:
+        version = (api.get_version() or {}).get("version") or ""
+    except Exception:                      # noqa: BLE001 - cosmetic
+        version = ""
+
+    return _reports.build(period, start, end, label, hosts=fleet, updates=pending,
+                          schedules=jobs, activity=rows, tz=tz,
+                          updates_ts=pending_ts or None,
+                          updates_cached=bool(pending_ts),
+                          generated_by=user or "", controller_version=version)
+
+
+@app.get("/api/reports")
+def report(period: str = "day", date: str = "", tz: str = "", source: str = "",
+           request: Request = None, user: str = Depends(require_login)):
+    """One reporting period's report as JSON. `period` is day | month | year,
+    `date` anchors it (YYYY-MM-DD / YYYY-MM / YYYY; omitted means the period
+    containing now), and `tz` is the IANA zone the period's boundaries are
+    measured in — 'today' is not the same day for the operator and for a
+    container running UTC."""
+    return _wrap(lambda: _report_payload(request, user, period, date, tz, source))
+
+
+@app.get("/api/reports.csv")
+def report_csv(period: str = "day", date: str = "", tz: str = "", source: str = "",
+               request: Request = None, user: str = Depends(require_login)):
+    """The same report as one CSV, every section under its own banner row."""
+    data = _report_payload(request, user, period, date, tz, source)
+    body = _reports.to_csv(data)
+    name = _reports.filename(data, "csv")
+    return Response(content=body, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/activity/summary")
+def activity_summary(request: Request = None, user: str = Depends(require_login)):
+    """Per-source counts for the whole retained log, so the console's filter
+    chips count the table rather than the page the browser happens to hold."""
+    return _wrap(lambda: _as_admin(request, api.get_activity_summary))
 
 
 @app.get("/api/controller-log")
@@ -5086,7 +5215,7 @@ def _host_bounded(command, secs):
 
 def _dispatch_one(entry, command, kind, become_password=None, token=None, description=None,
                   needs_sudo=True, log=True, poll_timeout=None, exec_timeout=None,
-                  want_root=False):
+                  want_root=False, scheduled=False):
     """Run one command on one host and return a normalized result,
     polling agent tasks to completion (bounded) so the response is
     synchronous from the browser's point of view.
@@ -5105,7 +5234,12 @@ def _dispatch_one(entry, command, kind, become_password=None, token=None, descri
     controller can derive the run-as user (runuser -u <admin>) and attribute
     the activity feed; `description` is the human label recorded in that feed.
     The subsequent agent-result polling does not need the token, so it isn't
-    held during the (bounded) poll loop."""
+    held during the (bounded) poll loop.
+
+    `scheduled` marks an unattended run the scheduler started. It has no token
+    to attribute — nobody is logged in at 02:00 — so without this the controller
+    recorded the run as a nameless key-only call (agent hosts) or wrote no
+    activity row whatsoever (SSH hosts)."""
     label = entry["label"]
     env = entry.get("environment") or "Unassigned"
     poll_timeout, exec_timeout = _reconcile_timeouts(poll_timeout, exec_timeout)
@@ -5114,7 +5248,7 @@ def _dispatch_one(entry, command, kind, become_password=None, token=None, descri
     try:
         outcome = _with_token(token, lambda: dispatch.run_on_entry(
             entry, command, kind=kind, become_password=become_password, description=description,
-            needs_sudo=needs_sudo, log=log, want_root=want_root))
+            needs_sudo=needs_sudo, log=log, want_root=want_root, scheduled=scheduled))
     except Exception as e:
         return {"host": label, "environment": env, "ok": False, "error": str(e),
                 "stdout": "", "stderr": "", "code": None}

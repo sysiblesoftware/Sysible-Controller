@@ -278,7 +278,7 @@ def _sudo_hint(entry):
 
 def run_on_entry(entry, command: str, kind: str = "command", description: str = None,
                  become_password: str = None, needs_sudo: bool = True, log: bool = True,
-                 want_root: bool = False):
+                 want_root: bool = False, scheduled: bool = False):
     """Run `command` on one merged-host entry (as produced by
     list_merged_hosts()). SSH executes synchronously over exec_remote()
     - the result is ready immediately. Agent dispatch is async - only a
@@ -291,6 +291,10 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
     `description` is the human label recorded in the controller's activity
     feed (e.g. "Set password for user-tester"); when omitted the controller
     falls back to a summary of the command itself.
+
+    `scheduled` marks an unattended run started by the controller's own
+    scheduler, so the activity row is attributed to 'schedule' rather than
+    landing as a nameless key-only call (SSH) or not being written at all.
     """
     entry = _underlying_entry(entry)
 
@@ -325,7 +329,8 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
         # run-as user's shell is the default.
         try:
             result = exec_remote(entry["id"], command, description=description,
-                                 become_password=become_password, log=log)
+                                 become_password=become_password, log=log,
+                                 scheduled=scheduled)
             stderr = result.get("stderr", "")
             return {
                 "sync": True,
@@ -339,7 +344,7 @@ def run_on_entry(entry, command: str, kind: str = "command", description: str = 
 
     task_ids = queue_command_on_hosts([entry["id"]], command, kind=kind,
                                       description=description, become_password=become_password,
-                                      log=log, want_root=want_root)
+                                      log=log, want_root=want_root, scheduled=scheduled)
     task_id = task_ids.get(entry["id"])
     return {
         "sync": False,

@@ -42,7 +42,7 @@ def set_host_environment(name: str, environment: str):
 
 
 def exec_remote(name: str, cmd: str, description: str = None, become_password: str = None,
-                log: bool = True):
+                log: bool = True, scheduled: bool = False):
     body = {"cmd": cmd}
     if description:
         body["description"] = description
@@ -50,6 +50,10 @@ def exec_remote(name: str, cmd: str, description: str = None, become_password: s
         body["become_password"] = become_password
     if not log:
         body["log"] = False
+    # An unattended scheduled run: tokenless by design, so the controller would
+    # otherwise write no activity row for it at all. See ExecRequest.scheduled.
+    if scheduled:
+        body["scheduled"] = True
     return _request("POST", f"/remote/hosts/{name}/exec", json=body)
 
 
@@ -191,8 +195,13 @@ def poll_agent_download(host_id: str, task_id, save_path):
 
 def queue_command_on_hosts(host_ids, command: str, kind: str = "command",
                            description: str = None, become_password: str = None,
-                           log: bool = True, want_root: bool = False):
+                           log: bool = True, want_root: bool = False,
+                           scheduled: bool = False):
     body_base = {"command": command, "kind": kind}
+    # See TaskCreateRequest.scheduled — attributes the row to 'schedule' instead
+    # of leaving a nightly fleet patch as a nameless 'api-key' call.
+    if scheduled:
+        body_base["scheduled"] = True
     if want_root:
         body_base["want_root"] = True
     if description:

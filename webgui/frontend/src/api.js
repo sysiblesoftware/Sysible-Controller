@@ -225,9 +225,23 @@ export const api = {
       method: "POST",
       body: { targets, params },
     }),
-  // Live Activity & Logs
-  activity: (limit = 200, sinceId = 0) =>
-    req(`/api/activity?limit=${limit}&since_id=${sinceId}`),
+  // Live Activity & Logs. `source` narrows to one class of caller and is applied
+  // by the CONTROLLER, in SQL, before the limit — narrowing in the browser meant
+  // asking for the newest 200 rows of everything and keeping whichever few were
+  // people, so the feed looked like it only held today. `beforeId` pages back.
+  activity: (limit = 200, sinceId = 0, source = "", beforeId = 0) =>
+    req(`/api/activity?limit=${limit}&since_id=${sinceId}`
+        + (source ? `&source=${encodeURIComponent(source)}` : "")
+        + (beforeId ? `&before_id=${beforeId}` : "")),
+  // Per-source counts over the whole retained log, for the filter chips.
+  activitySummary: () => req("/api/activity/summary"),
+  // Reports — one period (day | month | year) over hosts, patching, scheduled
+  // events and activity. `tz` is the operator's own zone, so the period's
+  // boundaries are their midnight and not the container's.
+  report: (period = "day", date = "", tz = "") =>
+    req(`/api/reports?period=${encodeURIComponent(period)}`
+        + (date ? `&date=${encodeURIComponent(date)}` : "")
+        + (tz ? `&tz=${encodeURIComponent(tz)}` : "")),
   controllerLog: (lines = 400) => req(`/api/controller-log?lines=${lines}`),
   // Settings
   admins: () => req("/api/admins"),

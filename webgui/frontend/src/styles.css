@@ -1422,3 +1422,69 @@ table.compact th, table.compact td { padding: 3px 6px; font-size: var(--fs-sm); 
   /* 9px of padding is a comfortable mouse target and a mean one for a thumb. */
   .btn, button, .tabs button, .rail-item { min-height: 40px; }
 }
+
+/* ---------------------------------------------------------------------------
+   Reports
+   --------------------------------------------------------------------------- */
+/* The stat strip: as many columns as fit, never fewer than one, and never a
+   fixed count -- a report is read on a laptop, on a phone and on paper. */
+.report-stats {
+  display: grid; gap: var(--sp-2); margin: 6px 0 12px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+.report-stats .card { padding: var(--sp-2) var(--sp-3); }
+.section-title.sub { text-transform: none; letter-spacing: 0; opacity: 0.85; }
+
+/* The print palette. Deliberately NOT a theme: paper is white and ink is black
+   whichever skin the operator chose, and printing a dark console wastes a
+   cartridge to produce something nobody can read. Tokens all the same, so the
+   printed report has one place to change rather than thirty. */
+:root {
+  --print-bg: #fff;
+  --print-ink: #000;
+  --print-ink-soft: #444;
+  --print-rule: #ccc;
+  --print-rule-strong: #bbb;
+}
+
+/* ---------------------------------------------------------------------------
+   Print
+   ---------------------------------------------------------------------------
+   The report's PDF is the browser's own "Save as PDF", so this stylesheet is
+   the PDF's layout. Writing a PDF by hand for a document that is five variable
+   length tables would produce a worse PDF than the engine already in front of
+   the operator -- and one that cannot reflow for paper size.
+
+   Everything that is a CONTROL disappears: a printed page cannot be clicked, so
+   a printed Refresh button is just ink. Everything that scrolls is unrolled,
+   because the part of a table below the fold does not exist on paper. */
+@media print {
+  /* Class names taken from the markup, not guessed: the rail, the page header
+     strip, the toast stack and the fleet bar are all screen furniture, and the
+     report's own buttons cannot be pressed on paper. */
+  .rail, .main-top, .toast-stack, .fleet-bar, .modal-bg,
+  .report-actions, .report-foot { display: none !important; }
+  /* .main-scroll is the ONLY scrolling element in the console (see the layout
+     note above): leaving it as an overflow box prints its first screenful and
+     drops the rest of the report. */
+  html, body, #root, .shell, .main, .main-scroll {
+    display: block !important; height: auto !important; max-height: none !important;
+    overflow: visible !important; background: var(--print-bg) !important; color: var(--print-ink) !important;
+  }
+  .card, .panel {
+    overflow: visible !important; max-height: none !important;
+    border: 1px solid var(--print-rule-strong) !important; background: var(--print-bg) !important;
+    box-shadow: none !important; break-inside: avoid;
+  }
+  /* A table that scrolled on screen must not be cropped on paper. */
+  table { width: 100% !important; border-collapse: collapse; font-size: 10pt; }
+  th, td { border: 1px solid var(--print-rule) !important; padding: 3px 5px !important;
+           color: var(--print-ink) !important; background: var(--print-bg) !important; }
+  thead { display: table-header-group; }   /* repeat headers on every page */
+  tr { break-inside: avoid; }
+  .faint, .muted { color: var(--print-ink-soft) !important; }
+  .section-title { break-after: avoid; color: var(--print-ink) !important; }
+  .report-stats { grid-template-columns: repeat(4, 1fr) !important; }
+  a[href]::after { content: ""; }          /* no URL footnotes in a table */
+  @page { margin: 14mm; }
+}

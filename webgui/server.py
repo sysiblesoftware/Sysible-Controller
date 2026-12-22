@@ -2235,6 +2235,45 @@ def fleet_updates(refresh: int = 0, live: int = 0, user: str = Depends(require_l
 from webgui import schedules  # noqa: E402
 
 
+def _schedule_poll_timeout(action):
+    """How long the scheduler waits for ONE host to finish, by action.
+
+    THE DEFECT THIS EXISTS FOR. Every scheduled action was dispatched with no
+    poll_timeout at all, so it silently took _dispatch_one's fallback -- the 60
+    second INTERACTIVE request cap. "Install all updates" is a full package
+    upgrade. _install_one, the path a human uses for the very same command,
+    polls for up to 1800s and explains why in its own docstring: "a big upgrade
+    outlasts the normal 60s request cap". The scheduler, which is how a fleet is
+    actually patched, got sixty seconds.
+
+    Reported as a Daily Patching job that read `partial` every night: 7/9
+    succeeded, suse-lab-1 and suse-lab-2 "timed out waiting for agent" -- the
+    two zypper hosts, the slowest package manager in the fleet, failing on the
+    one scheduled action that takes minutes, while Clean package cache (01:00)
+    and Trim filesystems (01:45) were green. Nothing was wrong with those hosts.
+    The console stopped listening while they were still patching, and then
+    called them failed for it.
+
+    And it compounds. The agent's task loop is SERIAL (see _reconcile_timeouts
+    below): the abandoned upgrade keeps running and blocks whatever is queued
+    behind it on that host, so the next night's run can time out before it even
+    starts. On 20/12 four hosts failed this way, on 21/12 and 22/12 two.
+
+    Nothing here bounds host-side work -- a mutating action deliberately leaves
+    exec_timeout unset so a real upgrade is never cut off half way -- so the
+    thing that ends the task is the agent's own command timeout, and the console
+    waits for exactly that. Same env var the interactive install reads, from the
+    same place, so the two cannot drift apart again.
+
+    REBOOT IS THE EXCEPTION and not an arbitrary one: the host has been told to
+    go away, so there is nothing to wait for. Waiting the full budget would park
+    the scheduler for half an hour on a machine that is already down.
+    """
+    if action == "reboot":
+        return float(os.getenv("SYSIBLE_SCHEDULE_REBOOT_TIMEOUT", "30"))
+    return float(os.getenv("SYSIBLE_FLEET_INSTALL_TIMEOUT", "1800"))
+
+
 def _run_scheduled_job(job):
     """Execute one scheduled job across its targets. Returns (status, detail)."""
     import time as _t
@@ -2341,7 +2380,9 @@ def _run_scheduled_job(job):
     desc = f"[scheduled by {job.get('created_by') or '?'}] {label}"
     ok = 0
     offline, failed = [], []
-    for e in entries:
+    wait = _schedule_poll_timeout(action)
+
+    def _one(e):
         # Tokenless (unattended root) + needs_sudo=False: no operator/become needed.
         # The creator is named in the description so the activity log still
         # attributes the (root) run to whoever set the schedule up.
@@ -2349,8 +2390,28 @@ def _run_scheduled_job(job):
         # tokenless SSH path wrote nothing at all and the agent path wrote an
         # anonymous 'api-key' row, so a nightly fleet patch was invisible in
         # the feed and the only record was the schedule's own "last run" field.
-        r = _dispatch_one(e, cmd, "command", None, None, desc, needs_sudo=False,
-                          scheduled=True)
+        try:
+            return _dispatch_one(e, cmd, "command", None, None, desc,
+                                 needs_sudo=False, scheduled=True,
+                                 poll_timeout=wait)
+        except Exception as ex:             # noqa: BLE001
+            return {"host": e.get("label") or e.get("id"), "ok": False,
+                    "error": f"{type(ex).__name__}: {ex}", "code": None}
+
+    # ACROSS THE FLEET AT ONCE, like every other fleet action in this console
+    # (the interactive install, the trust push, Baseline's prepare).
+    #
+    # Not a speed-up for its own sake: it is what makes the wait above safe.
+    # Serially, nine hosts at up to 1800s each could occupy the scheduler --
+    # ONE daemon thread, see _scheduler_loop -- for four and a half hours, and
+    # every other schedule behind it would simply not run. Concurrently the job
+    # takes as long as its slowest host, which is also what an operator means by
+    # "patch the fleet at 2am".
+    import concurrent.futures as _fut
+    with _fut.ThreadPoolExecutor(max_workers=_sweep_workers(len(entries))) as pool:
+        results = list(pool.map(_one, entries))
+
+    for e, r in zip(entries, results):
         if r.get("ok") or r.get("code") == 0 or (action == "reboot" and not r.get("error")):
             ok += 1
             continue

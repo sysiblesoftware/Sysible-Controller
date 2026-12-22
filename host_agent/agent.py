@@ -186,6 +186,28 @@ POLL_INTERVAL = float(os.getenv("SYSIBLE_POLL_INTERVAL", "1.5"))
 # and heartbeat loops back off exponentially from POLL_INTERVAL up to
 # CONN_BACKOFF_MAX, and snap back to POLL_INTERVAL the instant a request succeeds.
 CONN_BACKOFF_MAX = float(os.getenv("SYSIBLE_CONN_BACKOFF_MAX", "60"))
+
+# A HEARTBEAT MUST NOT BACK OFF PAST THE POINT OF LOOKING DEAD.
+#
+# The controller calls a host OFFLINE after SYSIBLE_AGENT_ONLINE_SECONDS --
+# 20s by default -- without a heartbeat, and a host it believes is offline is
+# SKIPPED by the fleet health sweep and by the patch probe. Not probed, not
+# graded, not reported stale: dropped from the scan entirely.
+#
+# The shared ladder above reaches past that almost immediately. Four
+# consecutive failed requests put the next beat 24 seconds out and six reach
+# the 60-second cap, so a brief controller hiccup did not merely delay a host,
+# it made the host invisible for a minute at a time. And because _conn_fail_count
+# is ONE counter shared with the task fetch, a failing task request slowed the
+# one request whose entire job is to say "I am alive" -- which is how a fleet
+# that is up reads as "hosts aren't scanned all the time".
+#
+# Moving heartbeats to their own thread fixed being busy with a long TASK.
+# This fixes being busy with a slow CONTROLLER. Heartbeats get their own,
+# shorter ceiling: high enough to stop hammering something unreachable, never
+# high enough to look dead to something reachable. At 8s a host misses at most
+# two beats inside the 20s window.
+HEARTBEAT_BACKOFF_MAX = float(os.getenv("SYSIBLE_HEARTBEAT_BACKOFF_MAX", "8"))
 _conn_fail_count = 0
 
 
@@ -316,6 +338,14 @@ def _current_poll_delay():
     if _conn_fail_count <= 0:
         return POLL_INTERVAL
     return min(POLL_INTERVAL * (2 ** min(_conn_fail_count, 8)), CONN_BACKOFF_MAX)
+
+
+def _current_heartbeat_delay():
+    """The same ladder, held under HEARTBEAT_BACKOFF_MAX. See the note there:
+    backing a heartbeat off past the controller's liveness window does not slow
+    the host down, it deletes the host from every sweep until the next beat
+    lands."""
+    return min(_current_poll_delay(), HEARTBEAT_BACKOFF_MAX)
 
 # How often the agent samples and reports performance metrics (load, memory,
 # worst-disk %). Deliberately decoupled from POLL_INTERVAL: heartbeats fire
@@ -1933,7 +1963,7 @@ def _heartbeat_loop(state):
             heartbeat(state)
         except Exception as e:               # incl. the two exit signals — the task loop handles those
             print("[agent] heartbeat thread:", e)
-        time.sleep(_current_poll_delay())
+        time.sleep(_current_heartbeat_delay())
 
 
 # =========================================================

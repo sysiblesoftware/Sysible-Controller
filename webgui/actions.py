@@ -1054,8 +1054,22 @@ _register(Action(name="net_vlan", tool="Network Management", label="Configure VL
     build=lambda p: api.cmd_configure_vlan(_s(p, "parent_iface"), _i(p, "vlan_id"), _s(p, "vlan_name"))))
 _register(Action(name="net_bridge", tool="Network Management", label="Configure bridge",
     params=[Param("bridge_name", "Bridge name"),
-            Param("slave_ifaces", "Slave interfaces", help="space-separated")],
-    build=lambda p: api.cmd_configure_bridge(_s(p, "bridge_name"), _s(p, "slave_ifaces"))))
+            Param("slave_ifaces", "Slave interfaces", help="space-separated"),
+            # Off by default. NetworkManager defaults it ON with a 15s forward
+            # delay, which costs ~30s of no carrier on the bridge at every
+            # bring-up -- long enough for DHCP to give up. See the reasoning in
+            # api.cmd_configure_bridge.
+            Param("stp", "Spanning Tree Protocol", type="select",
+                  options=["no", "yes"], default="no", required=False,
+                  option_labels={
+                      "no": "Off - ports forward immediately (recommended)",
+                      "yes": "On - adds ~30s before the bridge carries traffic",
+                  },
+                  help="Leave off unless this bridge has more than one path to "
+                       "the same network. A hypervisor bridge (one uplink plus "
+                       "VM taps) has no loop for STP to break.")],
+    build=lambda p: api.cmd_configure_bridge(_s(p, "bridge_name"), _s(p, "slave_ifaces"),
+                                             _s(p, "stp", "no"))))
 _register(Action(name="net_monitor_ports", tool="Network Management", label="Monitor ports",
     params=[], build=lambda p: api.cmd_monitor_ports()))
 _register(Action(name="net_tcpdump", tool="Network Management", label="Packet capture (tcpdump)",

@@ -495,15 +495,61 @@ def cmd_add_static_route(connection: str, destination_cidr: str, via_gateway: st
 
 # --- bonding / teaming / VLANs / bridges ------------------------------------
 
+def _nmcli_stand_down_rivals_fragment(device: str, keep_id: str) -> str:
+    """Stop the profile that ALREADY owns `device` from racing the new slave.
+
+    Enslaving eth0 adds a second profile for that one device. The profile the
+    host is using now -- "Wired connection 1", or whatever the installer left
+    -- is still there, still autoconnect=yes, still pointing at eth0. Which of
+    the two claims the device is then not a matter of configuration at all.
+    NetworkManager orders the candidates (nm_settings_connection_cmp_autoconnect_priority):
+
+        NM_CMP_RETURN(nm_utils_cmp_connection_by_autoconnect_priority(...));
+        NM_CMP_RETURN(_cmp_timestamp(a, b));
+        return _cmp_last_resort(a, b);
+
+    autoconnect-priority first, then the timestamp of each profile's last
+    SUCCESSFUL activation, then a tiebreak. Both profiles here have the default
+    priority 0, so the winner is decided by which one last came up -- and the
+    loser is whichever the host happened to boot with. The enslaved NIC can be
+    claimed by the old profile instead of by the bridge port.
+
+    So the old profile's autoconnect is turned off, and the operator is told
+    which one and why. It is NOT deleted: it holds their addressing, and they
+    may want it back if the bridge is torn down. Turning autoconnect off is
+    reversible; deleting is not.
+    """
+    q_dev = shlex.quote(device)
+    q_keep = shlex.quote(keep_id)
+    # `-t -f`, not `-g`: this file already uses that idiom throughout and it
+    # works on the older nmcli that `-g` (NM 1.10+) would rule out. `cut` strips
+    # the "field:" prefix that -t prints.
+    get = "cut -d: -f2-"
+    return (
+        'for _u in $(nmcli -t -f UUID connection show 2>/dev/null); do '
+        f'if [ "$(nmcli -t -f connection.interface-name connection show "$_u" 2>/dev/null | {get})" = {q_dev} ] '
+        f'&& [ "$(nmcli -t -f connection.id connection show "$_u" 2>/dev/null | {get})" != {q_keep} ] '
+        f'&& [ "$(nmcli -t -f connection.autoconnect connection show "$_u" 2>/dev/null | {get})" = "yes" ]; then '
+        f'echo "sysible: another profile ($(nmcli -t -f connection.id connection show "$_u" 2>/dev/null | {get})) '
+        f'also starts itself on {device}; turning its autoconnect off so it cannot claim the NIC instead of {keep_id}"; '
+        'nmcli connection modify "$_u" connection.autoconnect no || '
+        f'echo "sysible: could not turn off autoconnect on $_u - it may still race {keep_id} at boot" >&2; '
+        'fi; '
+        'done'
+    )
+
+
 def _nmcli_add_slaves_fragment(master: str, slave_ifaces: list, master_type: str) -> str:
     parts = []
     for s in slave_ifaces:
-        q_slave_name = shlex.quote(f"{s}-{master_type}-slave")
+        slave_id = f"{s}-{master_type}-slave"
+        q_slave_name = shlex.quote(slave_id)
         q_slave_dev = shlex.quote(s)
         q_master = shlex.quote(master)
         parts.append(
             f"nmcli connection add type ethernet con-name {q_slave_name} "
             f"ifname {q_slave_dev} master {q_master} && "
+            f"{_nmcli_stand_down_rivals_fragment(s, slave_id)} && "
             f"nmcli connection up {q_slave_name}"
         )
     return " && ".join(parts)
@@ -573,15 +619,68 @@ def cmd_configure_vlan(parent_iface: str, vlan_id, vlan_name: str = "") -> str:
     )
 
 
-def cmd_configure_bridge(bridge_name: str, slave_ifaces: str) -> str:
+def cmd_configure_bridge(bridge_name: str, slave_ifaces: str, stp: str = "no") -> str:
+    """Create a bridge and enslave NICs to it.
+
+    SPANNING TREE IS OFF BY DEFAULT, and that is the whole point of the `stp`
+    argument. NetworkManager's own defaults are stp=yes with a 15-second
+    forward delay:
+
+        #define NM_BRIDGE_STP_DEF           TRUE
+        #define NM_BRIDGE_FORWARD_DELAY_DEF 15u
+
+    With kernel STP a port walks BLOCKING -> LISTENING -> LEARNING ->
+    FORWARDING, one forward delay for each of the last two steps
+    (br_forward_delay_timer_expired), so it is 30 seconds, not 15. And the
+    kernel brings the BRIDGE device's carrier up only when a port gets to
+    FORWARDING -- `netif_carrier_on(br->dev)` sits in that branch. A DHCP
+    client on the bridge waits on carrier, so a bridge built with the defaults
+    can be a bridge with no address for half a minute, then an operator
+    wondering why the host came up without one.
+
+    A hypervisor bridge is one uplink plus VM taps. There is no loop for STP
+    to break, so it buys nothing and costs that delay on every single
+    bring-up. Off by default; an operator who really does have a loop to worry
+    about passes stp=yes and gets NetworkManager's standard timings with it.
+
+    forward-delay is deliberately NOT set. It does not need to be -- the kernel
+    short-circuits on either condition:
+
+        if (br->stp_enabled == BR_NO_STP || br->forward_delay == 0) {
+                br_set_state(p, BR_STATE_FORWARDING);
+
+    -- so `stp no` alone already means immediate forwarding. Setting
+    forward-delay 0 as well would also booby-trap the profile: NM validates it
+    as check_range(..., zero=!priv->stp), which accepts 0 only while STP is
+    off, so a later `nmcli con mod br0 bridge.stp yes` would be REJECTED as
+    out of range <2-30> rather than just turning STP on.
+    """
     bridge_name = _validate_iface(bridge_name, "Bridge name")
     slaves = _ifaces_list(slave_ifaces, "Slave interface(s)")
+    # strip BEFORE defaulting: the field is optional, so a cleared one arrives
+    # as "" or "  ", and `(stp or "no")` would call that a bad value instead of
+    # an absent one.
+    stp = (stp or "").strip().lower() or "no"
+    if stp not in ("no", "yes"):
+        raise ValueError(
+            f"Spanning Tree Protocol must be 'yes' or 'no', not {stp!r}.")
     q_bridge = shlex.quote(bridge_name)
     slaves_fragment = _nmcli_add_slaves_fragment(bridge_name, slaves, "bridge")
 
+    note = (
+        f'echo "sysible: spanning tree is off on {bridge_name}, so its ports '
+        f'forward as soon as they come up"'
+        if stp == "no" else
+        f'echo "sysible: spanning tree is ON for {bridge_name} as requested - '
+        f'its ports take about 30 seconds to start forwarding, and the bridge '
+        f'has no carrier until then" >&2'
+    )
+
     return (
         f"{_require_nmcli_fragment()}"
-        f"nmcli connection add type bridge con-name {q_bridge} ifname {q_bridge} && "
+        f"nmcli connection add type bridge con-name {q_bridge} ifname {q_bridge} "
+        f"bridge.stp {stp} && "
+        f"{note} && "
         f"{slaves_fragment} && "
         f"nmcli connection up {q_bridge} 2>&1"
     )

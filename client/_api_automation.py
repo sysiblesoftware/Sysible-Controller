@@ -502,6 +502,124 @@ def _rpm_update_flags(flags: str) -> str:
     return (" " + " ".join(out)) if out else ""
 
 
+# --------------------------------------------------------------------------
+# PATCHING MUST NOT TAKE THE HOST OFF THE NETWORK.
+#
+# Reported: "my hypervisor isn't getting an IP after patching through the
+# scheduler -- I have to reboot it to get an IP back."
+#
+# A Debian upgrade restarts services as it goes. NOT needrestart -- that was
+# the obvious suspect and it is innocent: under DEBIAN_FRONTEND=noninteractive
+# it downgrades ITSELF to list-only. From needrestart's own source:
+#     $is_tty = 0   if($opt_r eq 'i' && $debian_noninteractive);
+#     $opt_r  = 'l' if(!$is_tty && $opt_r eq 'i');
+# The restarts come from the packages themselves. Every maintainer script that
+# ships a systemd unit calls deb-systemd-invoke on upgrade, so upgrading
+# network-manager, systemd, ifupdown or openvswitch restarts the network stack
+# underneath whatever is running.
+#
+# On an ordinary host that is a blip. On a hypervisor the host's address sits
+# on a bridge with the physical NIC enslaved, and a NetworkManager restart can
+# leave the bridge up with no carrier and no lease: no IP until a reboot
+# re-runs the whole startup sequence. Which is exactly the report, including
+# why a reboot fixes it -- the on-disk config was never wrong, only the
+# runtime state.
+#
+# policy-rc.d is the documented way to say "install it, do not start it":
+# dpkg's invoke-rc.d consults it and treats exit 101 as "action forbidden". It
+# is what container image builds use for the same reason. Services therefore
+# keep running their OLD code until something restarts them, so this is only
+# honest if the host SAYS so afterwards -- hence the needrestart list and the
+# reboot-required report at the end, both of which the console already reads.
+_APT_NO_RESTART_PRE = r"""
+_PRC=/usr/sbin/policy-rc.d; _PRC_BAK=; _MARK=/run/sysible-patching
+if [ -e "$_PRC" ]; then _PRC_BAK="$_PRC.sysible-$$"; cp -a "$_PRC" "$_PRC_BAK"; fi
+_sysible_unhold() {
+  rm -f "$_MARK"
+  if [ -n "$_PRC_BAK" ]; then mv -f "$_PRC_BAK" "$_PRC"; else rm -f "$_PRC"; fi
+}
+# A trap is NOT enough and must not be relied on alone. POSIX shells run a
+# trap only once the foreground command returns, so a TERM arriving during a
+# twenty-minute apt sits unhandled until apt finishes -- and SIGKILL cannot be
+# trapped at all. A policy-rc.d left behind forbids EVERY service start on
+# that host, for good: far worse than the bug this fixes.
+#
+# So the guard is self-limiting. It forbids nothing unless a marker in /run
+# exists and is recent. /run is a tmpfs, so a reboot clears it; the age check
+# clears it even without one. Worst case after a kill -9 is a file that does
+# nothing.
+trap '_sysible_unhold' EXIT INT TERM HUP
+: > "$_MARK" 2>/dev/null || _MARK=/tmp/sysible-patching; : > "$_MARK"
+cat > "$_PRC" <<SYSIBLE_PRC && chmod 0755 "$_PRC"
+#!/bin/sh
+# Written by Sysible while patching, so a maintainer script cannot restart a
+# running service -- the host's network above all -- underneath the upgrade.
+# Self-limiting on purpose: see the marker checks below.
+[ -f "$_MARK" ] || exit 0
+[ -n "\$(find "$_MARK" -mmin +60 2>/dev/null)" ] && exit 0
+exit 101
+SYSIBLE_PRC
+"""
+
+# Even with policy-rc.d in place, make needrestart's mode explicit: a host
+# whose /etc/needrestart/needrestart.conf sets $nrconf{restart} = 'a' restarts
+# services on its own, and that setting beats the noninteractive downgrade.
+_APT_NO_RESTART_ENV = (
+    "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 "
+)
+
+_APT_NO_RESTART_POST = r"""
+_rc=$?
+_sysible_unhold; trap - EXIT INT TERM HUP
+# A patch that strands the host is worse than a patch that fails. The agent
+# runs this LOCALLY, so it is still alive to put the network back even when
+# the address it was reached on has gone.
+if ! ip route show default 2>/dev/null | grep -q .; then
+  echo "sysible: the default route disappeared during the upgrade - restoring networking" >&2
+  { nmcli networking on \
+      || systemctl restart NetworkManager \
+      || systemctl restart systemd-networkd \
+      || ifup -a; } >/dev/null 2>&1 || true
+  sleep 5
+  if ip route show default 2>/dev/null | grep -q .; then
+    echo "sysible: networking restored" >&2
+  else
+    echo "sysible: STILL NO DEFAULT ROUTE after the upgrade - this host needs a reboot" >&2
+  fi
+fi
+# Nothing was restarted, so say what is still running old code.
+if command -v needrestart >/dev/null 2>&1; then
+  _nr=$(needrestart -r l -b 2>/dev/null | grep -E '^NEEDRESTART-(SVC|KSTA)' || true)
+  if [ -n "$_nr" ]; then
+    echo "sysible: services are still running their old code (restart or reboot to apply):"
+    echo "$_nr" | sed 's/^/  /'
+  fi
+fi
+if [ -f /var/run/reboot-required ]; then
+  echo "sysible: A REBOOT IS REQUIRED to finish applying these updates"
+  [ -f /var/run/reboot-required.pkgs ] && sed 's/^/  /' /var/run/reboot-required.pkgs
+fi
+exit $_rc
+"""
+
+
+def _apt_upgrade_without_restarting_services(apt_cmd: str) -> str:
+    """Wrap an apt UPGRADE so no maintainer script restarts a running service.
+
+    Upgrades only. Installing a new package and having it start is what the
+    operator asked for; upgrading one that is already carrying the host's
+    network is not.
+    """
+    # No trailing newline: the dispatcher appends "; fi" straight after this,
+    # and a newline before it leaves a bare ";" at the start of a line, which
+    # is a shell syntax error that would break EVERY apt upgrade. Caught by
+    # running the generated command through `dash -n`, which is now a test.
+    return (_APT_NO_RESTART_PRE
+            + apt_cmd.replace("DEBIAN_FRONTEND=noninteractive ",
+                              _APT_NO_RESTART_ENV, 1)
+            + "\n" + _APT_NO_RESTART_POST).strip()
+
+
 def cmd_update_packages(names: str = "", flags: str = "") -> str:
     """Upgrades the named package(s), or every installed package if left blank.
 
@@ -515,7 +633,9 @@ def cmd_update_packages(names: str = "", flags: str = "") -> str:
             rpm_cmd=f'"$PKGMGR" update -y{rf} -- {pkgs}',
             zypper_cmd=zypper_transaction(f'zypper --non-interactive update -- {pkgs}',
                                          rerun_on_restart=True),
-            apt_cmd=f'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y -- {pkgs}',
+            apt_cmd=_apt_upgrade_without_restarting_services(
+                f'apt-get update && DEBIAN_FRONTEND=noninteractive '
+                f'apt-get install --only-upgrade -y -- {pkgs}'),
             # Arch does NOT support partial upgrades (`pacman -Sy pkg` is a documented
             # system-breaker). The only safe way to update anything is a full sync-upgrade,
             # so run that and say why rather than emitting the footgun.
@@ -527,7 +647,8 @@ def cmd_update_packages(names: str = "", flags: str = "") -> str:
         rpm_cmd=f'"$PKGMGR" upgrade -y{rf}',
         zypper_cmd=zypper_transaction('zypper --non-interactive update',
                                       rerun_on_restart=True),
-        apt_cmd='apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y',
+        apt_cmd=_apt_upgrade_without_restarting_services(
+            'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y'),
         pacman_cmd='pacman -Syu --noconfirm',
     )
 

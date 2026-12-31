@@ -134,6 +134,7 @@ _EXPECTED_HEREDOC = {
     "backup_schedule",        # /usr/local/sbin/sysible-backup.sh
     "dir_config_ldap_client", # /etc/sssd/sssd.conf
     "dir_krb_config",         # /etc/krb5.conf
+    "pkg_update",             # /usr/sbin/policy-rc.d, written while patching
     "policy_sudo",            # a sudoers drop-in
     "repo_create",            # a yum/apt repo file
     "svc_create",             # a .service unit

@@ -11,6 +11,7 @@ Needs:     pip install pytest httpx
 """
 import os
 import secrets
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -309,3 +310,63 @@ def drain_updates_sweeps(timeout: float = 30.0) -> None:
                 f"{len(alive)} background sweep(s) outlived the test")
         for t in alive:
             t.join(timeout=0.2)
+
+
+# ---------------------------------------------------------------------------
+# A TEST THAT COULD NOT RUN MUST NOT LOOK LIKE ONE THAT PASSED
+# ---------------------------------------------------------------------------
+# CI installed neither node nor a browser, so 210 of this suite's tests skipped
+# there on every push and the run went green anyway. Nothing was broken by it --
+# every one of those tests passes once the tooling is present -- which is
+# exactly why it survived: a silent skip reports the same colour as a pass, so
+# the gap had no symptom at all.
+#
+# With SYSIBLE_REQUIRE_FULL_SUITE set, a skip for MISSING TOOLING becomes a
+# failure. Not every skip: a suite is allowed to skip what genuinely does not
+# apply to the machine it is on (no firewall installed, no SLEP tree beside
+# this one). Only the ones that mean "this box was not set up to run me".
+_TOOLING_SKIPS = ("esbuild", "playwright", "chromium", "frontend/dist",
+                  "npm install", "no browser")
+
+_skipped_for_tooling = {}
+
+
+def _skip_reason(report):
+    lr = getattr(report, "longrepr", None)
+    if isinstance(lr, tuple) and len(lr) == 3:
+        return str(lr[2])
+    return ""
+
+
+def pytest_runtest_logreport(report):
+    if not report.skipped:
+        return
+    reason = _skip_reason(report)
+    low = reason.lower()
+    if any(m in low for m in _TOOLING_SKIPS):
+        _skipped_for_tooling[reason] = _skipped_for_tooling.get(reason, 0) + 1
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if not os.environ.get("SYSIBLE_REQUIRE_FULL_SUITE"):
+        return
+    if not _skipped_for_tooling:
+        return
+    total = sum(_skipped_for_tooling.values())
+    lines = [
+        "",
+        f"SYSIBLE_REQUIRE_FULL_SUITE is set and {total} test(s) were skipped "
+        "because the tooling to run them is missing:",
+    ]
+    for reason, n in sorted(_skipped_for_tooling.items(), key=lambda kv: -kv[1]):
+        lines.append(f"  {n:4d}  {reason}")
+    lines += [
+        "",
+        "These are not 'not applicable here' skips -- they mean this machine "
+        "was not set up to run them, and a green run that skipped them is "
+        "claiming coverage it does not have. Install the tooling or stop "
+        "setting SYSIBLE_REQUIRE_FULL_SUITE.",
+        "",
+    ]
+    print("\n".join(lines), file=sys.stderr)
+    session.exitstatus = 1

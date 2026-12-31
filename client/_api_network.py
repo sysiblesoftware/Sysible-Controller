@@ -495,6 +495,101 @@ def cmd_add_static_route(connection: str, destination_cidr: str, via_gateway: st
 
 # --- bonding / teaming / VLANs / bridges ------------------------------------
 
+def _nmcli_inherit_addressing_fragment(bridge: str, slave_ifaces: list) -> str:
+    """Give the bridge the addressing the NIC it is about to swallow is using.
+
+    `nmcli connection add type bridge` leaves ipv4.method at its default,
+    `auto`. On a DHCP host that happens to be right. On a statically addressed
+    one -- which a hypervisor usually is -- it is how you build a bridge,
+    enslave the NIC that holds 192.168.1.10, and watch the host come up asking
+    for a lease nothing answers. Same symptom as the STP delay, different
+    cause, and this one does not fix itself after thirty seconds.
+
+    WHERE THIS SITS IN THE COMMAND MATTERS MORE THAN WHAT IT DOES. It runs
+    before a single slave profile is added or brought up, while the old profile
+    still owns the NIC and the host still has its address. So if the addressing
+    cannot be worked out or cannot be applied, the command ABORTS having
+    changed nothing that affects reachability, rather than finishing and
+    leaving the operator to discover the host is gone.
+
+    The source is the profile currently ACTIVE on the device, because that is
+    the one actually carrying the address. If nothing is active, a profile that
+    names the device will do. If neither exists the device is not carrying an
+    address at all, so the bridge keeps DHCP and says so.
+    """
+    q_bridge = shlex.quote(bridge)
+    devs = " ".join(shlex.quote(d) for d in slave_ifaces)
+    # `nmcli -t` escapes ':' in VALUES as '\:', which matters for IPv6
+    # addresses and nothing else here. Unescaping unconditionally is a no-op
+    # when nmcli did not escape, so it costs nothing to be safe.
+    val = r"cut -d: -f2- | sed 's/\\:/:/g'"
+    get = f'nmcli -t -f %s connection show "$_src" 2>/dev/null | {val}'
+    # No `|| { ...; }` brace groups anywhere below: `if ! cmd; then` says the
+    # same thing, reads better, and keeps the braces out of the f-strings that
+    # build this.
+    return (
+        "_src=; "
+        # The profile up on the device right now is the one holding the address.
+        f"for _d in {devs}; do "
+        "_src=$(nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null "
+        "| awk -F: -v d=\"$_d\" '$2==d{print $1; exit}'); "
+        'if [ -n "$_src" ]; then break; fi; '
+        "done; "
+        # Nothing active: settle for a profile that at least names the device.
+        'if [ -z "$_src" ]; then '
+        f"for _d in {devs}; do "
+        "for _u in $(nmcli -t -f UUID connection show 2>/dev/null); do "
+        f'if [ "$(nmcli -t -f connection.interface-name connection show "$_u" 2>/dev/null | {val})" = "$_d" ]; then '
+        "_src=$_u; break; fi; "
+        "done; "
+        'if [ -n "$_src" ]; then break; fi; '
+        "done; "
+        "fi; "
+        'if [ -z "$_src" ]; then '
+        f'echo "sysible: none of the interfaces being enslaved is carrying an address, '
+        f'so {bridge} is left on DHCP" >&2; '
+        "else "
+        f"_m4=$({get % 'ipv4.method'}); "
+        f"_m6=$({get % 'ipv6.method'}); "
+        f"_name=$({get % 'connection.id'}); "
+        'if [ "$_m4" = manual ]; then '
+        f"_a4=$({get % 'ipv4.addresses'}); "
+        f"_g4=$({get % 'ipv4.gateway'}); "
+        f"_d4=$({get % 'ipv4.dns'}); "
+        'if [ -z "$_a4" ]; then '
+        f'echo "sysible: $_name is set to a static address but none could be read, so '
+        f'{bridge} would come up on DHCP and this host would lose its address - '
+        f'stopping before anything is changed" >&2; '
+        "exit 1; "
+        "fi; "
+        f"echo \"sysible: moving $_name's address ($_a4) onto {bridge}\"; "
+        f"if ! nmcli connection modify {q_bridge} ipv4.method manual "
+        'ipv4.addresses "$_a4" ${_g4:+ipv4.gateway "$_g4"} ${_d4:+ipv4.dns "$_d4"}; then '
+        f'echo "sysible: could not put that address on {bridge}; this host would come up '
+        f'on DHCP without it - stopping before anything is changed" >&2; '
+        "exit 1; "
+        "fi; "
+        "else "
+        f'echo "sysible: $_name uses ${{_m4:-DHCP}} for IPv4, which is what {bridge} '
+        f'already does - nothing to move"; '
+        "fi; "
+        'if [ "$_m6" = manual ]; then '
+        f"_a6=$({get % 'ipv6.addresses'}); "
+        f"_g6=$({get % 'ipv6.gateway'}); "
+        'if [ -n "$_a6" ]; then '
+        f"echo \"sysible: moving $_name's IPv6 address ($_a6) onto {bridge}\"; "
+        f"if ! nmcli connection modify {q_bridge} ipv6.method manual "
+        'ipv6.addresses "$_a6" ${_g6:+ipv6.gateway "$_g6"}; then '
+        f'echo "sysible: could not put the IPv6 address on {bridge} - stopping before '
+        f'anything is changed" >&2; '
+        "exit 1; "
+        "fi; "
+        "fi; "
+        "fi; "
+        "fi"
+    )
+
+
 def _nmcli_stand_down_rivals_fragment(device: str, keep_id: str) -> str:
     """Stop the profile that ALREADY owns `device` from racing the new slave.
 
@@ -681,6 +776,11 @@ def cmd_configure_bridge(bridge_name: str, slave_ifaces: str, stp: str = "no") -
         f"nmcli connection add type bridge con-name {q_bridge} ifname {q_bridge} "
         f"bridge.stp {stp} && "
         f"{note} && "
+        # Before the slaves, deliberately: see
+        # _nmcli_inherit_addressing_fragment. If the addressing cannot be
+        # carried over this exits while the NIC is still owned by its old
+        # profile and the host is still reachable.
+        f"{_nmcli_inherit_addressing_fragment(bridge_name, slaves)} && "
         f"{slaves_fragment} && "
         f"nmcli connection up {q_bridge} 2>&1"
     )

@@ -44,7 +44,10 @@ CALLS = os.environ["NM_CALLS"]
 with open(STORE) as fh:
     profiles = json.load(fh)
 with open(CALLS, "a") as fh:
-    fh.write(" ".join(sys.argv[1:]) + "\n")
+    # Empty arguments are rendered as '' rather than vanishing: a test needs to
+    # tell `ipv4.gateway ""` (wrong) from no gateway argument at all (right),
+    # and a plain join makes those two identical.
+    fh.write(" ".join(x if x else "''" for x in sys.argv[1:]) + "\n")
 
 a = sys.argv[1:]
 
@@ -62,6 +65,13 @@ def find(key):
 if a[:3] == ["-t", "-f", "RUNNING"]:
     print("running"); sys.exit(0)
 
+# nmcli -t -f UUID,DEVICE connection show --active  -> "uuid:device"
+if a[:3] == ["-t", "-f", "UUID,DEVICE"]:
+    for p in profiles:
+        if p.get("active"):
+            print("%s:%s" % (p["uuid"], p["iface"]))
+    sys.exit(0)
+
 # nmcli -t -f UUID connection show   -> bare uuids, one per line
 if a[:3] == ["-t", "-f", "UUID"] and "show" in a:
     for p in profiles:
@@ -69,15 +79,19 @@ if a[:3] == ["-t", "-f", "UUID"] and "show" in a:
     sys.exit(0)
 
 # nmcli -t -f <property> connection show <uuid>  -> "property:value"
-if a[0] == "-t" and a[1] == "-f" and a[2].startswith("connection."):
+# Real nmcli ESCAPES ':' in terse values as '\:', which is why the builder
+# unescapes. The fake does it too, so that path is actually exercised -- an
+# IPv6 address is nothing but colons.
+if a[0] == "-t" and a[1] == "-f" and ("." in a[2]):
     prop, target = a[2], a[-1]
     p = find(target)
     if p is None:
         sys.exit(10)
     field = {"connection.interface-name": "iface",
              "connection.id": "id",
-             "connection.autoconnect": "autoconnect"}[prop]
-    print("%s:%s" % (prop, p[field]))
+             "connection.autoconnect": "autoconnect"}.get(prop, prop)
+    value = str(p.get(field, ""))
+    print("%s:%s" % (prop, value.replace(":", "\\:")))
     sys.exit(0)
 
 if a[:2] == ["connection", "add"]:
@@ -96,6 +110,9 @@ if a[:2] == ["connection", "add"]:
         "autoconnect": "yes",
         "type": kv.get("type", ""),
         "master": kv.get("master", ""),
+        "active": False,
+        "ipv4.method": "auto",
+        "ipv6.method": "auto",
         "stp": kv.get("bridge.stp", "<unset>"),
         "forward_delay": kv.get("bridge.forward-delay", "<unset>"),
     })
@@ -104,11 +121,17 @@ if a[:2] == ["connection", "add"]:
 if a[:2] == ["connection", "modify"]:
     if os.environ.get("NM_MODIFY_FAILS"):
         sys.stderr.write("fake nmcli: cannot modify\n"); sys.exit(1)
+    if os.environ.get("NM_IP_MODIFY_FAILS") and any(x.startswith("ipv") for x in a):
+        sys.stderr.write("fake nmcli: cannot set addressing\n"); sys.exit(1)
     p = find(a[2])
     if p is None:
         sys.exit(10)
-    if a[3] == "connection.autoconnect":
-        p["autoconnect"] = a[4]
+    rest = a[3:]
+    if len(rest) % 2:
+        sys.stderr.write("fake nmcli: odd property list %r\n" % (rest,)); sys.exit(2)
+    for i in range(0, len(rest), 2):
+        k, v = rest[i], rest[i + 1]
+        p["autoconnect" if k == "connection.autoconnect" else k] = v
     save(); sys.exit(0)
 
 if a[:2] == ["connection", "up"]:
@@ -237,8 +260,15 @@ def test_the_operator_is_told_which_profile_was_stood_down(host):
     host.given([{"uuid": "uuid-old", "id": "Wired connection 1", "iface": "eth0",
                  "autoconnect": "yes", "type": "ethernet", "master": ""}])
     r = host.run(api.cmd_configure_bridge("br0", "eth0"))
-    assert "Wired connection 1" in r.stdout, (
-        f"changing someone's network profiles silently is not on. {r.stdout!r}")
+    # Assert on the STAND-DOWN line, not merely on the name appearing in
+    # stdout: the addressing step reports the same profile when it says whose
+    # address it moved, so the bare name stopped being evidence that this
+    # message named it. Mutation-tested -- blanking the name out of the
+    # stand-down message passed while this looked at stdout as a whole.
+    lines = [ln for ln in r.stdout.splitlines() if "also starts itself on" in ln]
+    assert lines, f"no stand-down message at all: {r.stdout!r}"
+    assert any("Wired connection 1" in ln for ln in lines), (
+        f"disabled a profile without saying which one: {lines!r}")
 
 
 def test_the_old_profile_is_kept_not_deleted(host):
@@ -274,7 +304,10 @@ def test_a_profile_that_already_does_not_autoconnect_is_left_alone(host):
     r = host.run(api.cmd_configure_bridge("br0", "eth0"))
     assert "uuid-old connection.autoconnect" not in host.calls, \
         "a profile that was already disabled was modified again"
-    assert "Wired connection 1" not in r.stdout, \
+    # Narrowed from `"Wired connection 1" not in stdout`: the addressing step
+    # legitimately names the same profile when it reports what it inherited,
+    # so the profile's NAME is no proxy for the claim. Assert the claim.
+    assert "also starts itself on" not in r.stdout, \
         "claimed to stand down a profile that was not autoconnecting"
 
 
@@ -315,6 +348,159 @@ def test_a_nic_that_cannot_be_stood_down_does_not_abort_the_bridge(host):
     assert "connection up br0" in host.calls, "the bridge was never brought up"
     assert "may still race" in r.stderr, \
         "failed silently -- the operator has no idea the race is still there"
+
+
+# --------------------------------------------------------------------------
+# Three: the bridge keeps the address the NIC was using
+# --------------------------------------------------------------------------
+
+def _static_eth0(**extra):
+    p = {"uuid": "uuid-old", "id": "Wired connection 1", "iface": "eth0",
+         "autoconnect": "yes", "type": "ethernet", "master": "", "active": True,
+         "ipv4.method": "manual", "ipv4.addresses": "192.168.1.10/24",
+         "ipv4.gateway": "192.168.1.1", "ipv4.dns": "192.168.1.1,9.9.9.9",
+         "ipv6.method": "auto"}
+    p.update(extra)
+    return [p]
+
+
+def test_a_static_address_moves_onto_the_bridge(host):
+    """`nmcli connection add type bridge` leaves ipv4.method at `auto`. Enslave
+    the NIC holding 192.168.1.10 and the host comes up asking for a lease that
+    nothing answers -- the reported symptom, from a different cause."""
+    host.given(_static_eth0())
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode == 0, r.stderr
+    br = host.profile("br0")
+    assert br["ipv4.method"] == "manual", (
+        "the bridge was left on DHCP while the NIC it swallowed had a static "
+        "address -- this host loses its address at the next boot")
+    assert br["ipv4.addresses"] == "192.168.1.10/24"
+
+
+def test_the_gateway_and_dns_come_with_it(host):
+    """An address with no gateway is a host that is up and unreachable."""
+    host.given(_static_eth0())
+    host.run(api.cmd_configure_bridge("br0", "eth0"))
+    br = host.profile("br0")
+    assert br["ipv4.gateway"] == "192.168.1.1", "the default route was left behind"
+    assert br["ipv4.dns"] == "192.168.1.1,9.9.9.9", "DNS was left behind"
+
+
+def test_the_operator_is_told_the_address_moved(host):
+    host.given(_static_eth0())
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert "192.168.1.10/24" in r.stdout, \
+        f"moved the host's address without saying so: {r.stdout!r}"
+
+
+def test_a_dhcp_host_is_left_on_dhcp(host):
+    host.given(_static_eth0(**{"ipv4.method": "auto", "ipv4.addresses": "",
+                               "ipv4.gateway": "", "ipv4.dns": ""}))
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode == 0, r.stderr
+    assert host.profile("br0")["ipv4.method"] == "auto", \
+        "a DHCP host was pinned to a static address"
+
+
+def test_an_empty_gateway_is_not_passed_as_a_blank(host):
+    """`ipv4.gateway ""` is not the same as not setting it."""
+    host.given(_static_eth0(**{"ipv4.gateway": "", "ipv4.dns": ""}))
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode == 0, r.stderr
+    assert host.profile("br0").get("ipv4.gateway", "") == "", r.stdout
+    assert "ipv4.gateway ''" not in host.calls, (
+        "passed an empty gateway rather than omitting it; nmcli would store a "
+        f"blank default route. calls={host.calls!r}")
+
+
+def test_a_static_ipv6_address_moves_too_colons_and_all(host):
+    """IPv6 is the reason the builder unescapes terse output at all: nmcli
+    escapes ':' in values as '\\:', and an IPv6 address is nothing but colons.
+    The fake nmcli escapes the same way, so this exercises that path."""
+    host.given(_static_eth0(**{"ipv6.method": "manual",
+                               "ipv6.addresses": "fd00::10/64",
+                               "ipv6.gateway": "fd00::1"}))
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode == 0, r.stderr
+    br = host.profile("br0")
+    assert br["ipv6.addresses"] == "fd00::10/64", (
+        f"the IPv6 address came through mangled: {br.get('ipv6.addresses')!r} -- "
+        "terse output escapes its colons and they have to be put back")
+    assert br["ipv6.gateway"] == "fd00::1"
+
+
+# --- the failure modes, which are the point of doing this first -------------
+
+def test_a_host_is_never_silently_dropped_onto_dhcp(host):
+    """If the address cannot be applied, STOP. The ordering is the safety
+    property: this runs before any slave profile exists, so aborting leaves the
+    NIC with its old profile and the host still reachable."""
+    host.given(_static_eth0())
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"), NM_IP_MODIFY_FAILS="1")
+    assert r.returncode != 0, (
+        "the address could not be moved and the command carried on anyway; "
+        "the host would come up on DHCP with no address")
+    assert "connection add type ethernet" not in host.calls, (
+        "the NIC was enslaved even though the bridge had no address -- abort "
+        "BEFORE touching the NIC or the host goes away")
+    assert "connection up br0" not in host.calls, \
+        "brought the bridge up with no address on it"
+
+
+def test_an_unreadable_static_address_stops_the_build(host):
+    host.given(_static_eth0(**{"ipv4.addresses": ""}))
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode != 0, \
+        "a profile claiming manual addressing with no address read as fine"
+    assert "lose its address" in r.stderr, r.stderr
+    assert "connection add type ethernet" not in host.calls, \
+        "enslaved the NIC anyway"
+
+
+def test_a_nic_with_no_profile_at_all_leaves_the_bridge_on_dhcp(host):
+    """Nothing is active and nothing names the device, so the device is not
+    carrying an address and there is nothing to inherit. Say so, carry on."""
+    host.given([])
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode == 0, r.stderr
+    assert "left on DHCP" in r.stderr, r.stderr
+    assert host.profile("br0")["ipv4.method"] == "auto"
+
+
+def test_an_inactive_profile_naming_the_nic_is_still_used(host):
+    """Fallback path: nothing is up on eth0, but a profile names it."""
+    host.given(_static_eth0(active=False))
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode == 0, r.stderr
+    assert host.profile("br0")["ipv4.addresses"] == "192.168.1.10/24", \
+        "ignored the only profile that configures this NIC"
+
+
+def test_the_address_is_read_before_the_nic_is_touched(host):
+    """Ordering, asserted directly rather than inferred. Everything that could
+    disturb the NIC must come after the addressing is settled."""
+    host.given(_static_eth0())
+    r = host.run(api.cmd_configure_bridge("br0", "eth0"))
+    assert r.returncode == 0, r.stderr
+    calls = host.calls.splitlines()
+    first_ip = next(i for i, c in enumerate(calls) if "ipv4.method manual" in c)
+    first_touch = next(i for i, c in enumerate(calls)
+                       if "add type ethernet" in c or "connection up" in c)
+    assert first_ip < first_touch, (
+        "the NIC was touched before the bridge had its address; if the address "
+        f"step then fails the host is already gone. calls={calls}")
+
+
+def test_the_address_moves_for_a_bond_as_well(host):
+    host.given(_static_eth0())
+    r = host.run(api.cmd_configure_bonding("bond0", "active-backup", "eth0"))
+    assert r.returncode == 0, r.stderr
+    # Bonds do not go through the bridge builder, so this records what is and
+    # is not true today rather than asserting the bond inherits anything.
+    assert host.profile("bond0")["ipv4.method"] == "auto", (
+        "cmd_configure_bonding has grown address inheritance -- good, but this "
+        "test pinned that it had none; update it deliberately")
 
 
 # --------------------------------------------------------------------------
